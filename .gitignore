@@ -68,3 +68,6 @@ var/
 
 # Локальные конфигурации
 claude_desktop_config.json
+
+# Состояние подключенных календарей (специфично для пользователя)
+connected_calendars.json
