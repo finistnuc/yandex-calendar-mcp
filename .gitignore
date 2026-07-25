@@ -71,3 +71,6 @@ claude_desktop_config.json
 
 # Состояние подключенных календарей (специфично для пользователя)
 connected_calendars.json
+
+# Личный график рабочих часов (специфично для пользователя, см. working_hours.example.yaml)
+working_hours.yaml
