@@ -22,6 +22,26 @@ MCP-сервер для интеграции Яндекс Календаря с 
 > ⚠️ **НЕ ИСПОЛЬЗУЙТЕ основной пароль от вашего аккаунта Яндекс!** ⚠️  
 > Пароль приложения — это отдельный, ограниченный по возможностям ключ доступа.
 
+## 🎥 Опционально: ссылки на созвон (Yandex Telemost)
+
+Если хотите, чтобы Claude сам подставлял ссылку на видеовстречу (`online=True`
+у `create_calendar_event`), нужен **отдельный** OAuth-токен — пароль приложения
+для этого не подходит:
+
+> 1. Зарегистрируйте OAuth-приложение на [oauth.yandex.ru/client/new](https://oauth.yandex.ru/client/new)
+> 2. В разделе "Доступ к данным" добавьте право `telemost-api:conferences.create`
+> 3. В качестве Redirect URI укажите `https://oauth.yandex.ru/verification_code`
+> 4. Скопируйте `ClientID` со страницы приложения
+> 5. Откройте `https://oauth.yandex.ru/authorize?response_type=token&client_id=<ClientID>`,
+>    войдите и скопируйте токен со страницы — сохраните его сразу
+> 6. Добавьте в `.env`: `TELEMOST_OAUTH_TOKEN=<токен>`
+>
+> Документация: [yandex.ru/dev/telemost/doc/ru/access](https://yandex.ru/dev/telemost/doc/ru/access)
+
+Без этого токена всё остальное (календарь, контакты, рабочие часы) работает как
+обычно — просто `online=True` без `TELEMOST_OAUTH_TOKEN` создаст событие без
+ссылки и вернёт предупреждение `conference_warning` в ответе.
+
 ## Возможности
 
 - 📅 Просмотр предстоящих событий в календаре, включая повторяющиеся
@@ -34,6 +54,8 @@ MCP-сервер для интеграции Яндекс Календаря с 
 - 🕒 Табличные рабочие часы (недельный шаблон + точечные исключения по датам) и поиск
   свободных окон нужной продолжительности с учётом занятости в календарях
 - 👥 Добавление участников в события по ФИО через адресную книгу Яндекса (CardDAV)
+- 🎥 Ссылки на созвон через Yandex Telemost — постоянная для повторяющихся серий,
+  новая уникальная для разовых онлайн-встреч
 
 ## Установка для Claude Desktop
 
@@ -243,12 +265,31 @@ byweekday?, until?, count?}`) и параметр `scope` (`this`/`following`/`a
 > ассистента (не техническое ограничение инструментов), описанное в докстрингах
 > `create_calendar_event`/`update_calendar_event`.
 
+### Ссылки на созвон
+
+```
+Создай встречу "Созвон с клиентом" завтра в 11:00, сделай её онлайн
+```
+
+```
+Создай еженедельную встречу "Стендап" по вторникам в 09:30, добавь ссылку на мою личную комнату
+```
+
+`online=True` у `create_calendar_event` подставляет ссылку автоматически, если
+`location` не задан явно: для разового события — новая уникальная ссылка через
+Yandex Telemost API, для повторяющегося — одна и та же личная комната
+(`TELEMOST_PERSONAL_LINK` из `.env`) на всю серию. Явно указанный `location`
+всегда имеет приоритет над `online`. Требует настройки `TELEMOST_OAUTH_TOKEN`
+(см. раздел выше) — без него событие всё равно создастся, но без ссылки,
+с предупреждением `conference_warning` в ответе.
+
 ## Доступные инструменты
 
 - `get_upcoming_events`: Получение предстоящих событий (из одного или всех подключенных календарей),
   повторяющиеся события развёрнуты в конкретные вхождения
-- `create_calendar_event`: Создание нового события, в том числе повторяющегося (`recurrence`)
-  и с участниками (`attendees`), в указанном (или единственном подключенном) календаре
+- `create_calendar_event`: Создание нового события, в том числе повторяющегося (`recurrence`),
+  с участниками (`attendees`) и ссылкой на созвон (`location`/`online`), в указанном
+  (или единственном подключенном) календаре
 - `update_calendar_event`: Изменение события — одно вхождение / это и последующие / вся серия (`scope`),
   включая участников
 - `delete_calendar_event`: Удаление события по его идентификатору (UID), по той же схеме `scope`
@@ -262,13 +303,15 @@ byweekday?, until?, count?}`) и параметр `scope` (`this`/`following`/`a
 - `search_contact`: Поиск контактов в адресной книге Яндекса по ФИО
 - `set_contact_override`: Ручное сопоставление ФИО -> email (для людей вне адресной книги
   или чтобы один раз разрешить неоднозначность)
+- `create_telemost_conference`: Создать видеовстречу через Yandex Telemost отдельно от события
 
 `create_calendar_event`, `update_calendar_event`, `delete_calendar_event`,
-`set_working_hours_override` и `set_contact_override` возвращают структурированный JSON:
-`{"success": true, "message": "...", "event": {...}}` при успехе или
-`{"success": false, "error_code": "...", "error": "..."}` при ошибке (коды вроде
-`CALENDAR_AMBIGUOUS`, `EVENT_NOT_FOUND`, `INVALID_INPUT`, `ATTENDEE_AMBIGUOUS`,
-`ATTENDEE_NOT_FOUND`, `CARDDAV_ERROR`).
+`set_working_hours_override`, `set_contact_override` и `create_telemost_conference`
+возвращают структурированный JSON: `{"success": true, "message": "...", "event": {...}}`
+при успехе или `{"success": false, "error_code": "...", "error": "..."}` при ошибке
+(коды вроде `CALENDAR_AMBIGUOUS`, `EVENT_NOT_FOUND`, `INVALID_INPUT`,
+`ATTENDEE_AMBIGUOUS`, `ATTENDEE_NOT_FOUND`, `CARDDAV_ERROR`, `TELEMOST_NOT_CONFIGURED`,
+`TELEMOST_API_ERROR`).
 
 ## Разработка и расширение
 

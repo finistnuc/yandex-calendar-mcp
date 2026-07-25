@@ -69,6 +69,7 @@ from zoneinfo import ZoneInfo
 from caldav.lib.error import NotFoundError as CalDAVNotFoundError
 from working_hours import WorkingHours
 from yandex_contacts import YandexContacts
+from yandex_telemost import TelemostClient
 
 # Коды ошибок структурированного результата (см. YandexCalendarEvents._error)
 CALENDAR_NOT_CONNECTED = "CALENDAR_NOT_CONNECTED"
@@ -80,6 +81,8 @@ CALDAV_ERROR = "CALDAV_ERROR"
 ATTENDEE_AMBIGUOUS = "ATTENDEE_AMBIGUOUS"
 ATTENDEE_NOT_FOUND = "ATTENDEE_NOT_FOUND"
 CARDDAV_ERROR = "CARDDAV_ERROR"
+TELEMOST_NOT_CONFIGURED = "TELEMOST_NOT_CONFIGURED"
+TELEMOST_API_ERROR = "TELEMOST_API_ERROR"
 
 
 class YandexCalendarEvents:
@@ -100,7 +103,8 @@ class YandexCalendarEvents:
     def __init__(self, caldav_url: str = None,
                  username: str = None, password: str = None,
                  state_file: str = None, working_hours_file: str = None,
-                 contacts_override_file: str = None):
+                 contacts_override_file: str = None,
+                 telemost_oauth_token: str = None, telemost_personal_link: str = None):
         self.caldav_url = caldav_url
         self.username = username
         self.password = password
@@ -125,6 +129,11 @@ class YandexCalendarEvents:
 
         # Контакты Яндекса через CardDAV (поиск по ФИО для участников событий)
         self.contacts = YandexContacts(username, password, override_file=contacts_override_file)
+
+        # Telemost: генерация ссылок на созвон для разовых событий
+        self.telemost = TelemostClient(telemost_oauth_token)
+        # Постоянная ссылка для повторяющихся серий, если явно не передана своя
+        self.telemost_personal_link = telemost_personal_link
 
         if caldav_url and username and password:
             self._init_caldav()
@@ -534,7 +543,9 @@ class YandexCalendarEvents:
                            end: datetime.datetime, description: str = "",
                            calendar_id: Optional[str] = None,
                            recurrence: Optional[Dict[str, Any]] = None,
-                           attendees: Optional[List[str]] = None) -> Dict[str, Any]:
+                           attendees: Optional[List[str]] = None,
+                           location: Optional[str] = None,
+                           online: bool = False) -> Dict[str, Any]:
         """
         Создать новое событие через CalDAV
 
@@ -551,6 +562,14 @@ class YandexCalendarEvents:
                 "until" и "count" взаимоисключающие. Если не задан - событие разовое.
             attendees: Список участников (email или ФИО, резолвится через адресную
                 книгу). Если хоть один не резолвится однозначно - событие НЕ создаётся.
+            location: Место/ссылка на встречу. Если задано - используется как есть
+                (и для повторяющихся, и для разовых событий), online игнорируется.
+            online: Если True и location не задан - подставить ссылку на созвон:
+                для повторяющегося события (recurrence задан) - постоянная личная
+                комната (TELEMOST_PERSONAL_LINK из .env), одна на всю серию; для
+                разового - новая уникальная ссылка через Telemost API. Если Telemost
+                не настроен/недоступен - событие всё равно создаётся, без location,
+                но в ответе появляется "conference_warning".
 
         Returns:
             Dict[str, Any]: {"success": True, "message": ..., "event": {...}} либо
@@ -572,6 +591,18 @@ class YandexCalendarEvents:
             if attendees_error:
                 return attendees_error
 
+        resolved_location = location
+        conference_warning = None
+        if not resolved_location and online:
+            if recurrence:
+                resolved_location = self.telemost_personal_link
+            else:
+                conf_result = await self.telemost.create_conference()
+                if conf_result.get("success"):
+                    resolved_location = conf_result["join_url"]
+                else:
+                    conference_warning = conf_result.get("error")
+
         event_uid = f"{datetime.datetime.now().timestamp()}@yandex.ru"
 
         vevent = icalendar.Event()
@@ -581,6 +612,8 @@ class YandexCalendarEvents:
         vevent.add('dtend', end)
         if description:
             vevent.add('description', description)
+        if resolved_location:
+            vevent.add('location', resolved_location)
         if rrule:
             vevent.add('rrule', rrule)
         if resolved_attendees:
@@ -603,9 +636,23 @@ class YandexCalendarEvents:
 
         event_dict = self._vevent_dict(vevent, resolved_id)
         calendar_name = self.calendar_meta[resolved_id]["name"]
+        extra = {"conference_warning": conference_warning} if conference_warning else {}
         return self._success(
-            f"Событие '{title}' успешно создано в календаре '{calendar_name}'", event=event_dict
+            f"Событие '{title}' успешно создано в календаре '{calendar_name}'",
+            event=event_dict, **extra
         )
+
+    async def create_telemost_conference(self) -> Dict[str, Any]:
+        """
+        Создать новую видеовстречу через Telemost API (без привязки к событию
+        календаря - разовый вызов для получения ссылки).
+
+        Returns:
+            Dict[str, Any]: {"success": True, "id": ..., "join_url": ...} либо
+                {"success": False, "error_code": "TELEMOST_NOT_CONFIGURED"|"TELEMOST_API_ERROR",
+                 "error": ...}
+        """
+        return await self.telemost.create_conference()
 
     # ------------------------------------------------------------------
     # Изменение событий
