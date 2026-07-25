@@ -7,11 +7,12 @@ MCP-сервер для Яндекс Календаря
 Этот модуль реализует MCP-сервер (Model Context Protocol),
 предоставляющий Claude доступ к Яндекс Календарю. Основные возможности:
 
-1. Получение предстоящих событий из календаря (get_upcoming_events)
-2. Создание новых событий в календаре (create_calendar_event)
-3. Удаление событий по их идентификатору (delete_calendar_event)
-4. Просмотр всех календарей аккаунта (list_calendars)
-5. Подключение/отключение календарей, с которыми работает сервер
+1. Получение предстоящих событий из календаря, включая повторяющиеся (get_upcoming_events)
+2. Создание новых событий в календаре, в том числе повторяющихся (create_calendar_event)
+3. Изменение событий - одно вхождение / это и последующие / вся серия (update_calendar_event)
+4. Удаление событий - целиком или по той же схеме scope (delete_calendar_event)
+5. Просмотр всех календарей аккаунта (list_calendars)
+6. Подключение/отключение календарей, с которыми работает сервер
    (connect_calendar, disconnect_calendar, list_connected_calendars)
 
 Сервер использует библиотеку FastMCP для организации взаимодействия
@@ -56,6 +57,23 @@ calendar_event = YandexCalendarEvents(
     username=USERNAME,
     password=PASSWORD
 )
+
+
+def _parse_date_time(date_str: str, time_str: str) -> datetime.datetime:
+    """
+    Разобрать дату/время в формате ДД.ММ.ГГГГ / ЧЧ:ММ в datetime.
+    Бросает ValueError с понятным сообщением при некорректном формате.
+    """
+    try:
+        day, month, year = map(int, date_str.split('.'))
+        hour, minute = map(int, time_str.split(':'))
+        return datetime.datetime(year, month, day, hour, minute)
+    except ValueError as e:
+        raise ValueError(
+            f"Ошибка формата даты или времени: {str(e)}. "
+            f"Используйте формат ДД.ММ.ГГГГ для даты и ЧЧ:ММ для времени."
+        ) from e
+
 
 @mcp.tool()
 async def get_upcoming_events(
@@ -113,10 +131,11 @@ async def create_calendar_event(
     duration_minutes: int = 60,
     description: str = "",
     calendar_id: Optional[str] = None,
+    recurrence: Optional[Dict[str, Any]] = None,
     ctx: Context = None
 ) -> str:
     """
-    Запланировать новое событие в Яндекс Календаре.
+    Запланировать новое событие в Яндекс Календаре, в том числе повторяющееся.
 
     Args:
         title (str): Название события.
@@ -127,10 +146,15 @@ async def create_calendar_event(
         calendar_id (str, optional): Id подключенного календаря, в котором создать событие
                     (см. list_connected_calendars). Обязателен, если подключено больше одного
                     календаря; если подключен ровно один, используется он.
+        recurrence (dict, optional): Параметры повторения события:
+                    {"freq": "DAILY"|"WEEKLY"|"MONTHLY", "interval"?: int,
+                     "byweekday"?: ["mon".."sun", ...], "until"?: "ДД.ММ.ГГГГ", "count"?: int}.
+                    "until" и "count" взаимоисключающие. Если не задан - событие разовое.
         ctx (Context): Контекст MCP, предоставляемый автоматически.
 
     Returns:
-        str: Сообщение о результате создания события.
+        str: JSON вида {"success": true, "message": "...", "event": {...}} либо
+             {"success": false, "error_code": "...", "error": "..."}.
     """
     if ctx:
         await ctx.info(f"Попытка создания события: {title} на {start_date} {start_time}")
@@ -138,34 +162,28 @@ async def create_calendar_event(
     if not calendar_event.caldav_client:
         error_msg = "Ошибка: не удалось подключиться к Яндекс Календарю. Проверьте учетные данные."
         if ctx:
-            ctx.error(error_msg)
+            await ctx.error(error_msg)
         return error_msg
 
     try:
-        # Преобразование строк даты и времени в datetime
-        try:
-            day, month, year = map(int, start_date.split('.'))
-            hour, minute = map(int, start_time.split(':'))
+        start = _parse_date_time(start_date, start_time)
+    except ValueError as e:
+        if ctx:
+            await ctx.error(str(e))
+        return str(e)
 
-            start = datetime.datetime(year, month, day, hour, minute)
-            end = start + datetime.timedelta(minutes=duration_minutes)
+    end = start + datetime.timedelta(minutes=duration_minutes)
 
-        except ValueError as e:
-            error_msg = f"Ошибка формата даты или времени: {str(e)}. Используйте формат ДД.ММ.ГГГГ для даты и ЧЧ:ММ для времени."
-            if ctx:
-                await ctx.error(error_msg)
-            return error_msg
-
-        # Создание события
-        result = await calendar_event.create_event(title, start, end, description, calendar_id)
+    try:
+        result = await calendar_event.create_event(title, start, end, description, calendar_id, recurrence)
 
         if ctx:
-            if "успешно" in result:
-                await ctx.info(result)
+            if result.get("success"):
+                await ctx.info(result.get("message", ""))
             else:
-                await ctx.error(result)
+                await ctx.error(result.get("error", ""))
 
-        return result
+        return json.dumps(result, ensure_ascii=False, indent=2)
 
     except Exception as e:
         error_msg = f"Ошибка при создании события: {str(e)}"
@@ -175,8 +193,111 @@ async def create_calendar_event(
 
 
 @mcp.tool()
+async def update_calendar_event(
+    uid: str,
+    scope: str = "all",
+    occurrence_date: Optional[str] = None,
+    occurrence_time: Optional[str] = None,
+    title: Optional[str] = None,
+    start_date: Optional[str] = None,
+    start_time: Optional[str] = None,
+    duration_minutes: Optional[int] = None,
+    description: Optional[str] = None,
+    location: Optional[str] = None,
+    calendar_id: Optional[str] = None,
+    ctx: Context = None
+) -> str:
+    """
+    Изменить существующее событие в Яндекс Календаре.
+
+    Args:
+        uid (str): UID события (мастер-события для повторяющихся серий).
+        scope (str): "this" - только одно вхождение, "following" - это и все
+                    последующие вхождения (заводит новую серию с новым UID), "all" -
+                    вся серия/разовое событие целиком. По умолчанию: "all".
+        occurrence_date (str, optional): Дата исходного вхождения (ДД.ММ.ГГГГ).
+                    Обязателен при scope != "all".
+        occurrence_time (str, optional): Время исходного вхождения (ЧЧ:ММ).
+                    Обязателен при scope != "all".
+        title (str, optional): Новое название события.
+        start_date (str, optional): Новая дата начала (ДД.ММ.ГГГГ).
+        start_time (str, optional): Новое время начала (ЧЧ:ММ). Обязательно вместе с start_date.
+        duration_minutes (int, optional): Новая продолжительность в минутах
+                    (учитывается только вместе с start_date/start_time).
+        description (str, optional): Новое описание.
+        location (str, optional): Новое место/ссылка на встречу.
+        calendar_id (str, optional): Id подключенного календаря. Обязателен, если
+                    подключено больше одного.
+        ctx (Context): Контекст MCP, предоставляемый автоматически.
+
+    Returns:
+        str: JSON вида {"success": true, "message": "...", "event": {...}} (при
+             scope="following" дополнительно "series_split": true, "new_uid": "...")
+             либо {"success": false, "error_code": "...", "error": "..."}.
+    """
+    if ctx:
+        await ctx.info(f"Попытка изменения события {uid} (scope={scope})")
+
+    if not calendar_event.caldav_client:
+        error_msg = "Ошибка: не удалось подключиться к Яндекс Календарю. Проверьте учетные данные."
+        if ctx:
+            await ctx.error(error_msg)
+        return error_msg
+
+    occurrence_start = None
+    if scope != "all":
+        if not occurrence_date or not occurrence_time:
+            error_msg = "Для scope='this'/'following' нужно указать occurrence_date и occurrence_time."
+            if ctx:
+                await ctx.error(error_msg)
+            return error_msg
+        try:
+            occurrence_start = _parse_date_time(occurrence_date, occurrence_time)
+        except ValueError as e:
+            if ctx:
+                await ctx.error(str(e))
+            return str(e)
+
+    start = None
+    end = None
+    if start_date and start_time:
+        try:
+            start = _parse_date_time(start_date, start_time)
+        except ValueError as e:
+            if ctx:
+                await ctx.error(str(e))
+            return str(e)
+        if duration_minutes is not None:
+            end = start + datetime.timedelta(minutes=duration_minutes)
+
+    try:
+        result = await calendar_event.update_event(
+            uid, scope=scope, occurrence_start=occurrence_start,
+            title=title, start=start, end=end, description=description,
+            location=location, calendar_id=calendar_id
+        )
+
+        if ctx:
+            if result.get("success"):
+                await ctx.info(result.get("message", ""))
+            else:
+                await ctx.error(result.get("error", ""))
+
+        return json.dumps(result, ensure_ascii=False, indent=2)
+
+    except Exception as e:
+        error_msg = f"Ошибка при изменении события: {str(e)}"
+        if ctx:
+            await ctx.error(error_msg)
+        return error_msg
+
+
+@mcp.tool()
 async def delete_calendar_event(
     event_uid: str,
+    scope: str = "all",
+    occurrence_date: Optional[str] = None,
+    occurrence_time: Optional[str] = None,
     calendar_id: Optional[str] = None,
     ctx: Context = None
 ) -> str:
@@ -185,32 +306,56 @@ async def delete_calendar_event(
 
     Args:
         event_uid (str): Уникальный идентификатор события (uid).
+        scope (str): "this" - только одно вхождение, "following" - это и все
+                    последующие вхождения, "all" - всё событие/вся серия целиком.
+                    По умолчанию: "all".
+        occurrence_date (str, optional): Дата удаляемого вхождения (ДД.ММ.ГГГГ).
+                    Обязателен при scope != "all".
+        occurrence_time (str, optional): Время удаляемого вхождения (ЧЧ:ММ).
+                    Обязателен при scope != "all".
         calendar_id (str, optional): Id подключенного календаря, из которого удалить событие.
-                    Если не указан, поиск ведется по всем подключенным календарям.
+                    Обязателен, если подключено больше одного календаря.
         ctx (Context): Контекст MCP, предоставляемый автоматически.
 
     Returns:
-        str: Сообщение о результате удаления события.
+        str: JSON вида {"success": true, "message": "...", "event": {...}} либо
+             {"success": false, "error_code": "...", "error": "..."}.
     """
     if ctx:
-        await ctx.info(f"Попытка удаления события с ID: {event_uid}")
+        await ctx.info(f"Попытка удаления события с ID: {event_uid} (scope={scope})")
 
     if not calendar_event.caldav_client:
         error_msg = "Ошибка: не удалось подключиться к Яндекс Календарю. Проверьте учетные данные."
         if ctx:
-            ctx.error(error_msg)
+            await ctx.error(error_msg)
         return error_msg
 
+    occurrence_start = None
+    if scope != "all":
+        if not occurrence_date or not occurrence_time:
+            error_msg = "Для scope='this'/'following' нужно указать occurrence_date и occurrence_time."
+            if ctx:
+                await ctx.error(error_msg)
+            return error_msg
+        try:
+            occurrence_start = _parse_date_time(occurrence_date, occurrence_time)
+        except ValueError as e:
+            if ctx:
+                await ctx.error(str(e))
+            return str(e)
+
     try:
-        result = await calendar_event.delete_event(event_uid, calendar_id)
+        result = await calendar_event.delete_event(event_uid, scope=scope,
+                                                     occurrence_start=occurrence_start,
+                                                     calendar_id=calendar_id)
 
         if ctx:
-            if "успешно" in result:
-                await ctx.info(result)
+            if result.get("success"):
+                await ctx.info(result.get("message", ""))
             else:
-                await ctx.error(result)
+                await ctx.error(result.get("error", ""))
 
-        return result
+        return json.dumps(result, ensure_ascii=False, indent=2)
 
     except Exception as e:
         error_msg = f"Ошибка при удалении события: {str(e)}"
