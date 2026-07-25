@@ -6,15 +6,18 @@
 Он реализует:
 
 1. Подключение к календарю с использованием учетных данных Яндекс
-2. Создание новых событий в календаре
-3. Получение списка предстоящих событий в текстовом или JSON формате
-4. Удаление событий по их уникальному идентификатору (UID)
-5. Парсинг и форматирование данных iCal
+2. Обнаружение всех календарей аккаунта и управление тем, с какими из них
+   работает сервер (подключение/отключение конкретных календарей)
+3. Создание новых событий в календаре, в том числе повторяющихся (RRULE)
+4. Изменение и удаление событий, включая одно вхождение / это и последующие
+   вхождения / всю серию целиком (для повторяющихся событий)
+5. Получение списка предстоящих событий (с разверткой повторяющихся в конкретные
+   вхождения) в текстовом или JSON формате
 
 Требования:
 - Учетная запись Яндекс
 - Пароль приложения (создается на странице https://id.yandex.ru/security/app-passwords)
-- Установленные зависимости (caldav, bs4, httpx)
+- Установленные зависимости (caldav, icalendar, recurring-ical-events, httpx, python-dotenv)
 
 Пример использования:
     calendar = YandexCalendarEvents(
@@ -22,15 +25,28 @@
         username="your_email@yandex.ru",
         password="app_password"
     )
-    
-    # Получение событий
+
+    # Список календарей аккаунта и какие из них подключены
+    calendars = calendar.list_calendars()
+
+    # Подключить/отключить календарь для работы
+    calendar.connect_calendar("calendar_id")
+    calendar.disconnect_calendar("calendar_id")
+
+    # Получение событий (по всем подключенным календарям или по одному)
     events = await calendar.get_upcoming_events(days=7, format_type="json")
-    
-    # Создание события
-    result = await calendar.create_event("Встреча", start, end, "Описание")
-    
-    # Удаление события
-    result = await calendar.delete_event("event_uid")
+
+    # Создание повторяющегося события в конкретном календаре
+    result = await calendar.create_event(
+        "Планёрка", start, end, "Еженедельная встреча команды",
+        calendar_id="calendar_id", recurrence={"freq": "WEEKLY", "count": 10}
+    )
+
+    # Изменение одного вхождения серии
+    result = await calendar.update_event(uid, scope="this", occurrence_start=start, title="Планёрка (перенос)")
+
+    # Удаление события (или его части, если оно повторяющееся)
+    result = await calendar.delete_event("event_uid", scope="all")
 
 Автор: Alexander Gorlov
 Лицензия: MIT
@@ -39,25 +55,70 @@
 import httpx
 import re
 import json
+import os
+import asyncio
 import datetime
 from typing import List, Dict, Any, Optional, Tuple, Union
 from bs4 import BeautifulSoup
 import caldav
 from caldav.elements import dav
+import icalendar
+import recurring_ical_events
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+from caldav.lib.error import NotFoundError as CalDAVNotFoundError
+
+# Коды ошибок структурированного результата (см. YandexCalendarEvents._error)
+CALENDAR_NOT_CONNECTED = "CALENDAR_NOT_CONNECTED"
+NO_CALENDARS_CONNECTED = "NO_CALENDARS_CONNECTED"
+CALENDAR_AMBIGUOUS = "CALENDAR_AMBIGUOUS"
+EVENT_NOT_FOUND = "EVENT_NOT_FOUND"
+INVALID_INPUT = "INVALID_INPUT"
+CALDAV_ERROR = "CALDAV_ERROR"
+
 
 class YandexCalendarEvents:
+    # Дни недели RRULE/BYDAY <-> короткие обозначения, используемые в tool-параметрах
+    _WEEKDAY_TO_ICAL = {
+        "mon": "MO", "tue": "TU", "wed": "WE", "thu": "TH",
+        "fri": "FR", "sat": "SA", "sun": "SU",
+    }
+    _RECURRENCE_FREQS = {"DAILY", "WEEKLY", "MONTHLY"}
+    # Часовой пояс аккаунта (Красноярск, UTC+7, без перехода на летнее время).
+    # CalDAV Яндекса для разовых событий отдаёт наивные локальные даты как есть, но для
+    # повторяющихся - сам проставляет DTSTART;TZID=Asia/Krasnoyarsk и переводит RRULE UNTIL
+    # в UTC (Z), даже если изначально отправлялись наивные значения (подтверждено вживую).
+    # Поэтому все даты читаются через _to_naive (аккуратно приводит и то, и другое к
+    # наивному локальному времени), а UNTIL при отправке явно кодируется в UTC через _until_utc.
+    _ACCOUNT_TZ = ZoneInfo("Asia/Krasnoyarsk")
+
     def __init__(self, caldav_url: str = None,
-                 username: str = None, password: str = None):
+                 username: str = None, password: str = None,
+                 state_file: str = None):
         self.caldav_url = caldav_url
         self.username = username
         self.password = password
         self.caldav_client = None
+
+        # Все календари, найденные в аккаунте: id -> объект Calendar
+        self.available_calendars: Dict[str, Any] = {}
+        # Метаданные календарей: id -> {"id", "name", "url"}
+        self.calendar_meta: Dict[str, Dict[str, str]] = {}
+        # Id календарей, с которыми сейчас работает сервер (сохраняются между запусками)
+        self.active_calendar_ids: List[str] = []
+        # Обратная совместимость: календарь по умолчанию (первый подключенный)
         self.caldav_calendar = None
+
+        # Файл, в котором сохраняется список подключенных календарей
+        self.state_file = state_file or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "connected_calendars.json"
+        )
+
         if caldav_url and username and password:
             self._init_caldav()
 
     def _init_caldav(self):
-        """Инициализация CalDAV клиента"""
+        """Инициализация CalDAV клиента и обнаружение календарей аккаунта"""
         try:
             # Создаем клиента с учетными данными
             self.caldav_client = caldav.DAVClient(
@@ -65,228 +126,838 @@ class YandexCalendarEvents:
                 username=self.username,
                 password=self.password
             )
-            
+
             # Получаем principal (основной календарь)
             principal = self.caldav_client.principal()
-            
+
             # Получаем все доступные календари
             calendars = principal.calendars()
-            
+
             if not calendars:
                 raise Exception("No calendars found")
-                
-            # Используем первый доступный календарь
-            self.caldav_calendar = calendars[0]
-            print(f"Successfully connected to calendar: {self.caldav_calendar.name}")
-            
+
+            self.available_calendars = {}
+            self.calendar_meta = {}
+            for calendar in calendars:
+                calendar_id = self._calendar_id(calendar)
+                self.available_calendars[calendar_id] = calendar
+                self.calendar_meta[calendar_id] = {
+                    "id": calendar_id,
+                    "name": calendar.get_display_name() or calendar_id,
+                    "url": str(calendar.url),
+                }
+
+            self._load_active_calendars()
+
+            print(
+                f"Successfully connected to CalDAV. Найдено календарей: "
+                f"{len(self.available_calendars)}, подключено: {len(self.active_calendar_ids)}"
+            )
+
         except Exception as e:
             print(f"CalDAV Error: {str(e)}")
             self.caldav_client = None
+            self.available_calendars = {}
+            self.calendar_meta = {}
+            self.active_calendar_ids = []
             self.caldav_calendar = None
 
-    def _parse_ical_event(self, event_data: str) -> Dict[str, Any]:
-        """
-        Парсинг iCal данных события
-        
-        Args:
-            event_data (str): Сырые данные события в формате iCal
-            
-        Returns:
-            Dict[str, Any]: Словарь с данными события
-        """
-        event_dict = {}
-        event_lines = event_data.split('\n')
-        
-        # Общие поля, которые мы хотим извлечь
-        for line in event_lines:
-            line = line.strip()
-            if line.startswith('SUMMARY:'):
-                event_dict['title'] = line.replace('SUMMARY:', '')
-            elif line.startswith('DESCRIPTION:'):
-                event_dict['description'] = line.replace('DESCRIPTION:', '')
-            elif line.startswith('LOCATION:'):
-                event_dict['location'] = line.replace('LOCATION:', '')
-            elif line.startswith('UID:'):
-                event_dict['uid'] = line.replace('UID:', '')
-            elif line.startswith('DTSTART'):
-                try:
-                    date_str = line.split(':')[1]
-                    # Преобразуем дату из формата YYYYMMDDTHHMMSS
-                    dt = datetime.datetime.strptime(date_str[:15], '%Y%m%dT%H%M%S')
-                    event_dict['start_time'] = dt.isoformat()
-                    event_dict['start_display'] = dt.strftime('%d.%m.%Y %H:%M')
-                except Exception:
-                    # Если формат даты другой, пропускаем
-                    pass
-            elif line.startswith('DTEND'):
-                try:
-                    date_str = line.split(':')[1]
-                    dt = datetime.datetime.strptime(date_str[:15], '%Y%m%dT%H%M%S')
-                    event_dict['end_time'] = dt.isoformat()
-                    event_dict['end_display'] = dt.strftime('%d.%m.%Y %H:%M')
-                except Exception:
-                    # Если формат даты другой, пропускаем
-                    pass
-            elif line.startswith('CREATED'):
-                try:
-                    date_str = line.split(':')[1]
-                    dt = datetime.datetime.strptime(date_str[:15], '%Y%m%dT%H%M%S')
-                    event_dict['created'] = dt.isoformat()
-                except Exception:
-                    # Если формат даты другой, пропускаем
-                    pass
-            elif line.startswith('LAST-MODIFIED'):
-                try:
-                    date_str = line.split(':')[1]
-                    dt = datetime.datetime.strptime(date_str[:15], '%Y%m%dT%H%M%S')
-                    event_dict['last_modified'] = dt.isoformat()
-                except Exception:
-                    # Если формат даты другой, пропускаем
-                    pass
-            elif line.startswith('CATEGORIES:'):
-                event_dict['categories'] = line.replace('CATEGORIES:', '').split(',')
-            elif line.startswith('STATUS:'):
-                event_dict['status'] = line.replace('STATUS:', '')
-            elif line.startswith('TRANSP:'):
-                event_dict['transparency'] = line.replace('TRANSP:', '')
-            elif line.startswith('SEQUENCE:'):
-                try:
-                    event_dict['sequence'] = int(line.replace('SEQUENCE:', ''))
-                except ValueError:
-                    pass
-                
-        return event_dict
+    @staticmethod
+    def _calendar_id(calendar) -> str:
+        """Стабильный короткий идентификатор календаря на основе его URL"""
+        return str(calendar.url).rstrip('/').split('/')[-1]
 
-    async def create_event(self, title: str, start: datetime.datetime, 
-                           end: datetime.datetime, description: str = "") -> str:
+    @staticmethod
+    def _get_event_by_uid(calendar, uid: str):
+        """
+        Найти событие по UID.
+
+        caldav's object_by_uid()/get_object_by_uid() отправляет CalDAV REPORT
+        с текстовым фильтром по UID - это подтверждено вживую отклоняется CalDAV-
+        сервером Яндекса (400 Bad Request), независимо от типа события. Все события,
+        создаваемые этим классом, имеют предсказуемый URL (<calendar_url><UID>.ics -
+        та же схема, что caldav сам использует при создании через add_event), поэтому
+        ищем прямым GET по этому URL вместо REPORT.
+
+        Returns:
+            caldav.Event или None, если событие с таким UID не найдено.
+        """
+        url = calendar.url.join(quote(uid.replace('/', '%2F')) + '.ics')
+        try:
+            return calendar.event_by_url(url)
+        except CalDAVNotFoundError:
+            return None
+
+    def _load_active_calendars(self):
+        """Загрузить список подключенных календарей из файла состояния"""
+        state = {}
+        if os.path.exists(self.state_file):
+            try:
+                with open(self.state_file, "r", encoding="utf-8") as f:
+                    state = json.load(f)
+            except (json.JSONDecodeError, OSError):
+                state = {}
+
+        saved_ids = state.get("active_calendar_ids")
+        if saved_ids is None:
+            # Первый запуск: по умолчанию подключаем первый найденный календарь,
+            # чтобы поведение "из коробки" совпадало с прежним однокалендарным режимом
+            self.active_calendar_ids = list(self.available_calendars)[:1]
+            self._save_active_calendars()
+        else:
+            # Оставляем только те id, что до сих пор существуют в аккаунте
+            self.active_calendar_ids = [
+                cid for cid in saved_ids if cid in self.available_calendars
+            ]
+
+        self._sync_default_calendar()
+
+    def _save_active_calendars(self):
+        """Сохранить список подключенных календарей в файл состояния"""
+        try:
+            with open(self.state_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"active_calendar_ids": self.active_calendar_ids},
+                    f, ensure_ascii=False, indent=2
+                )
+        except OSError as e:
+            print(f"Не удалось сохранить состояние подключенных календарей: {e}")
+
+    def _sync_default_calendar(self):
+        """Обновить self.caldav_calendar (используется для обратной совместимости)"""
+        self.caldav_calendar = (
+            self.available_calendars[self.active_calendar_ids[0]]
+            if self.active_calendar_ids else None
+        )
+
+    def list_calendars(self) -> List[Dict[str, Any]]:
+        """
+        Список всех календарей, найденных в аккаунте Яндекс, с отметкой,
+        какие из них сейчас подключены для работы.
+        """
+        return [
+            {**meta, "connected": cid in self.active_calendar_ids}
+            for cid, meta in self.calendar_meta.items()
+        ]
+
+    def list_connected_calendars(self) -> List[Dict[str, Any]]:
+        """Список календарей, подключенных для работы прямо сейчас"""
+        return [self.calendar_meta[cid] for cid in self.active_calendar_ids]
+
+    def connect_calendar(self, calendar_id: str) -> str:
+        """
+        Подключить календарь по его id, чтобы инструменты сервера
+        (получение/создание/удаление событий) могли с ним работать.
+        """
+        if calendar_id not in self.available_calendars:
+            return (
+                f"Календарь с id '{calendar_id}' не найден в аккаунте. "
+                f"Используйте list_calendars, чтобы получить список доступных id."
+            )
+        if calendar_id in self.active_calendar_ids:
+            return f"Календарь '{self.calendar_meta[calendar_id]['name']}' уже подключен"
+
+        self.active_calendar_ids.append(calendar_id)
+        self._save_active_calendars()
+        self._sync_default_calendar()
+        return f"Календарь '{self.calendar_meta[calendar_id]['name']}' успешно подключен"
+
+    def disconnect_calendar(self, calendar_id: str) -> str:
+        """Отключить календарь по его id от работы с сервером"""
+        if calendar_id not in self.active_calendar_ids:
+            return f"Календарь с id '{calendar_id}' не подключен"
+
+        self.active_calendar_ids.remove(calendar_id)
+        self._save_active_calendars()
+        self._sync_default_calendar()
+        return f"Календарь '{self.calendar_meta[calendar_id]['name']}' отключен"
+
+    # ------------------------------------------------------------------
+    # Структурированный результат write-операций
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _success(message: str, event: Optional[Dict[str, Any]] = None, **extra) -> Dict[str, Any]:
+        result: Dict[str, Any] = {"success": True, "message": message}
+        if event is not None:
+            result["event"] = event
+        result.update(extra)
+        return result
+
+    @staticmethod
+    def _error(code: str, message: str, **extra) -> Dict[str, Any]:
+        result: Dict[str, Any] = {"success": False, "error_code": code, "error": message}
+        result.update(extra)
+        return result
+
+    def _resolve_calendar(self, calendar_id: Optional[str] = None) -> Tuple[Any, Optional[str], Optional[Dict[str, Any]]]:
+        """
+        Определить, с каким подключенным календарем работать для операций,
+        которым нужен ровно один календарь (создание/изменение/удаление события,
+        получение событий без указания calendar_id).
+
+        Returns:
+            Tuple[calendar, calendar_id, error]: calendar и calendar_id заполнены,
+            если ошибок нет, иначе заполнено error (структурированный словарь ошибки).
+        """
+        if calendar_id:
+            if calendar_id not in self.active_calendar_ids:
+                return None, None, self._error(
+                    CALENDAR_NOT_CONNECTED,
+                    f"Календарь с id '{calendar_id}' не подключен. "
+                    f"Подключите его через connect_calendar или выберите id из list_connected_calendars."
+                )
+            return self.available_calendars[calendar_id], calendar_id, None
+
+        if not self.active_calendar_ids:
+            return None, None, self._error(
+                NO_CALENDARS_CONNECTED,
+                "Нет подключенных календарей. Используйте list_calendars и connect_calendar, "
+                "чтобы выбрать календарь для работы."
+            )
+
+        if len(self.active_calendar_ids) > 1:
+            options = [
+                {"id": cid, "name": self.calendar_meta[cid]["name"]}
+                for cid in self.active_calendar_ids
+            ]
+            return None, None, self._error(
+                CALENDAR_AMBIGUOUS,
+                "Подключено несколько календарей. Укажите calendar_id, с каким из них работать.",
+                options=options
+            )
+
+        only_id = self.active_calendar_ids[0]
+        return self.available_calendars[only_id], only_id, None
+
+    # ------------------------------------------------------------------
+    # Работа с icalendar-компонентами событий
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _to_naive(cls, value) -> datetime.datetime:
+        """
+        Привести значение DTSTART/DTEND/RECURRENCE-ID/RRULE UNTIL к наивному
+        локальному datetime (Красноярск, UTC+7).
+
+        Разовые события CalDAV Яндекса отдаёт как наивное локальное время без
+        offset. Но повторяющиеся события сервер сам нормализует - проставляет
+        DTSTART;TZID=Asia/Krasnoyarsk и переводит RRULE UNTIL в UTC (Z), даже если
+        изначально отправлялись наивные значения. Чтобы корректно работать с обоими
+        случаями, любое tz-aware значение аккуратно пересчитывается в часовой пояс
+        аккаунта (а не просто обрезается tzinfo - для UTC-значений это дало бы
+        неверное время).
+        """
+        if isinstance(value, datetime.datetime):
+            if value.tzinfo is not None:
+                return value.astimezone(cls._ACCOUNT_TZ).replace(tzinfo=None)
+            return value
+        # value - datetime.date (событие на весь день, без времени)
+        return datetime.datetime.combine(value, datetime.time())
+
+    @classmethod
+    def _until_utc(cls, local_naive: datetime.datetime) -> datetime.datetime:
+        """
+        Подготовить значение для RRULE UNTIL: явно в UTC, пересчитанное из наивного
+        локального времени аккаунта (Красноярск, UTC+7). RFC5545 §3.3.10 требует
+        UTC для UNTIL, когда DTSTART несёт таймзону - а Яндекс всегда проставляет
+        TZID на DTSTART повторяющихся событий, даже для изначально наивных значений
+        (подтверждено вживую: отправка наивного/floating UNTIL рядом с TZID'нутым
+        DTSTART приводит к тому, что сервер переинтерпретирует границу серии не там,
+        где она задумывалась).
+        """
+        return local_naive.replace(tzinfo=cls._ACCOUNT_TZ).astimezone(datetime.timezone.utc)
+
+    def _vevent_dict(self, vevent, calendar_id: str,
+                     recurrence_id: Optional[datetime.datetime] = None) -> Dict[str, Any]:
+        """Собрать словарь события из icalendar VEVENT-компонента."""
+        start = self._to_naive(vevent['dtstart'].dt) if 'dtstart' in vevent else None
+        end = self._to_naive(vevent['dtend'].dt) if 'dtend' in vevent else None
+
+        if recurrence_id is None and 'recurrence-id' in vevent:
+            recurrence_id = self._to_naive(vevent['recurrence-id'].dt)
+
+        return {
+            "uid": str(vevent.get('uid', '')),
+            "title": str(vevent.get('summary', '')),
+            "description": str(vevent.get('description', '')),
+            "location": str(vevent.get('location', '')),
+            "start_time": start.isoformat() if start else None,
+            "start_display": start.strftime('%d.%m.%Y %H:%M') if start else None,
+            "end_time": end.isoformat() if end else None,
+            "end_display": end.strftime('%d.%m.%Y %H:%M') if end else None,
+            "calendar_id": calendar_id,
+            "calendar_name": self.calendar_meta[calendar_id]["name"],
+            "is_recurring": ('rrule' in vevent) or (recurrence_id is not None),
+            "recurrence_id": recurrence_id.isoformat() if recurrence_id else None,
+        }
+
+    def _build_rrule(self, recurrence: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """
+        Построить словарь RRULE для icalendar из recurrence-параметров tool'а
+        ({freq, interval?, byweekday?, until?, count?}).
+
+        Returns:
+            Tuple[rrule_dict, error]: rrule_dict заполнен, если ошибок валидации нет,
+            иначе error - структурированная ошибка (INVALID_INPUT).
+        """
+        freq = str(recurrence.get("freq", "")).upper()
+        if freq not in self._RECURRENCE_FREQS:
+            return None, self._error(
+                INVALID_INPUT,
+                f"Некорректная частота повторения: '{recurrence.get('freq')}'. "
+                f"Допустимо: DAILY, WEEKLY, MONTHLY."
+            )
+
+        until = recurrence.get("until")
+        count = recurrence.get("count")
+        if until and count:
+            return None, self._error(
+                INVALID_INPUT,
+                "Нельзя одновременно указать 'until' и 'count' для повторяющегося события."
+            )
+
+        rrule: Dict[str, Any] = {"FREQ": [freq]}
+
+        interval = recurrence.get("interval")
+        if interval:
+            rrule["INTERVAL"] = [int(interval)]
+
+        byweekday = recurrence.get("byweekday")
+        if byweekday:
+            try:
+                rrule["BYDAY"] = [self._WEEKDAY_TO_ICAL[str(d).lower()] for d in byweekday]
+            except KeyError as e:
+                return None, self._error(
+                    INVALID_INPUT,
+                    f"Некорректный день недели: {e}. Допустимо: mon, tue, wed, thu, fri, sat, sun."
+                )
+
+        if until:
+            try:
+                day, month, year = map(int, str(until).split('.'))
+                rrule["UNTIL"] = [self._until_utc(datetime.datetime(year, month, day, 23, 59, 59))]
+            except ValueError:
+                return None, self._error(
+                    INVALID_INPUT, "Некорректный формат 'until', используйте ДД.ММ.ГГГГ."
+                )
+
+        if count:
+            rrule["COUNT"] = [int(count)]
+
+        return rrule, None
+
+    def _rrule_to_recurrence_params(self, rrule) -> Dict[str, Any]:
+        """Преобразовать icalendar RRULE обратно в recurrence-параметры (freq/interval/byweekday)."""
+        freq = str(rrule.get('FREQ', [''])[0])
+        recurrence: Dict[str, Any] = {"freq": freq}
+
+        interval = rrule.get('INTERVAL')
+        if interval:
+            recurrence["interval"] = int(interval[0])
+
+        byday = rrule.get('BYDAY')
+        if byday:
+            reverse_map = {v: k for k, v in self._WEEKDAY_TO_ICAL.items()}
+            recurrence["byweekday"] = [reverse_map.get(str(d), str(d).lower()) for d in byday]
+
+        return recurrence
+
+    def _add_exdate(self, master_vevent, occurrence_start: datetime.datetime):
+        """Добавить EXDATE на мастер-событие (исключить одно вхождение из RRULE)."""
+        master_vevent.add('exdate', occurrence_start)
+
+    def _remove_override(self, ical_instance, occurrence_start: datetime.datetime):
+        """Убрать override-подкомпонент (VEVENT с RECURRENCE-ID) на конкретную дату, если есть."""
+        ical_instance.subcomponents = [
+            c for c in ical_instance.subcomponents
+            if not (
+                isinstance(c, icalendar.Event) and 'recurrence-id' in c
+                and self._to_naive(c['recurrence-id'].dt) == occurrence_start
+            )
+        ]
+
+    def _remove_overrides_from(self, ical_instance, occurrence_start: datetime.datetime):
+        """Убрать все override-подкомпоненты (VEVENT с RECURRENCE-ID) на эту дату и позже."""
+        ical_instance.subcomponents = [
+            c for c in ical_instance.subcomponents
+            if not (
+                isinstance(c, icalendar.Event) and 'recurrence-id' in c
+                and self._to_naive(c['recurrence-id'].dt) >= occurrence_start
+            )
+        ]
+
+    # ------------------------------------------------------------------
+    # Создание событий
+    # ------------------------------------------------------------------
+
+    async def create_event(self, title: str, start: datetime.datetime,
+                           end: datetime.datetime, description: str = "",
+                           calendar_id: Optional[str] = None,
+                           recurrence: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Создать новое событие через CalDAV
-        
-        Args:
-            title (str): Название события
-            start (datetime.datetime): Дата и время начала события
-            end (datetime.datetime): Дата и время окончания события
-            description (str, optional): Описание события. По умолчанию: ""
-            
-        Returns:
-            str: Сообщение о результате создания события
-        """
-        if not self.caldav_calendar:
-            return "CalDAV не настроен"
-            
-        event_uid = f"{datetime.datetime.now().timestamp()}@yandex.ru"
-        ical = f"""BEGIN:VCALENDAR
-VERSION:2.0
-BEGIN:VEVENT
-DTSTART:{start.strftime('%Y%m%dT%H%M%S')}
-DTEND:{end.strftime('%Y%m%dT%H%M%S')}
-SUMMARY:{title}
-DESCRIPTION:{description}
-UID:{event_uid}
-END:VEVENT
-END:VCALENDAR"""
 
-        # Используем блок asyncio для выполнения синхронной операции в асинхронном контексте
-        import asyncio
+        Args:
+            title: Название события
+            start: Дата и время начала события
+            end: Дата и время окончания события
+            description: Описание события. По умолчанию: ""
+            calendar_id: Id подключенного календаря, в котором создать событие.
+                Если не указан и подключен ровно один календарь - используется он.
+            recurrence: Параметры повторения события:
+                {"freq": "DAILY"|"WEEKLY"|"MONTHLY", "interval"?: int,
+                 "byweekday"?: ["mon".."sun"], "until"?: "ДД.ММ.ГГГГ", "count"?: int}
+                "until" и "count" взаимоисключающие. Если не задан - событие разовое.
+
+        Returns:
+            Dict[str, Any]: {"success": True, "message": ..., "event": {...}} либо
+                {"success": False, "error_code": ..., "error": ...}
+        """
+        calendar, resolved_id, error = self._resolve_calendar(calendar_id)
+        if error:
+            return error
+
+        rrule = None
+        if recurrence:
+            rrule, rrule_error = self._build_rrule(recurrence)
+            if rrule_error:
+                return rrule_error
+
+        event_uid = f"{datetime.datetime.now().timestamp()}@yandex.ru"
+
+        vevent = icalendar.Event()
+        vevent.add('uid', event_uid)
+        vevent.add('summary', title)
+        vevent.add('dtstart', start)
+        vevent.add('dtend', end)
+        if description:
+            vevent.add('description', description)
+        if rrule:
+            vevent.add('rrule', rrule)
+
+        ical = icalendar.Calendar()
+        ical.add('version', '2.0')
+        ical.add_component(vevent)
+        ics_data = ical.to_ical().decode('utf-8')
+
         try:
             # Выполняем синхронную операцию в отдельном потоке
             # чтобы не блокировать основной поток выполнения
             def _add_event():
-                return self.caldav_calendar.add_event(ical)
-                
+                return calendar.add_event(ics_data)
+
             await asyncio.to_thread(_add_event)
-            return f"Событие '{title}' успешно создано"
         except Exception as e:
-            return f"Ошибка создания события: {str(e)}"
+            return self._error(CALDAV_ERROR, f"Ошибка создания события: {str(e)}")
 
-    async def delete_event(self, event_uid: str) -> str:
+        event_dict = self._vevent_dict(vevent, resolved_id)
+        calendar_name = self.calendar_meta[resolved_id]["name"]
+        return self._success(
+            f"Событие '{title}' успешно создано в календаре '{calendar_name}'", event=event_dict
+        )
+
+    # ------------------------------------------------------------------
+    # Изменение событий
+    # ------------------------------------------------------------------
+
+    async def update_event(self, uid: str, scope: str = "all",
+                           occurrence_start: Optional[datetime.datetime] = None,
+                           title: Optional[str] = None,
+                           start: Optional[datetime.datetime] = None,
+                           end: Optional[datetime.datetime] = None,
+                           description: Optional[str] = None,
+                           location: Optional[str] = None,
+                           calendar_id: Optional[str] = None) -> Dict[str, Any]:
         """
-        Удалить событие по UID
-        
+        Изменить существующее событие.
+
         Args:
-            event_uid (str): Уникальный идентификатор события для удаления
-            
-        Returns:
-            str: Сообщение о результате удаления события
-        """
-        if not self.caldav_calendar:
-            return "CalDAV не настроен"
-        
-        import asyncio  
-        try:
-            # Выполняем синхронные операции CalDAV в отдельном потоке
-            def _delete_event():
-                event = self.caldav_calendar.object_by_uid(event_uid)
-                if event:
-                    event.delete()
-                    return f"Событие {event_uid} успешно удалено"
-                return "Событие не найдено"
-                
-            result = await asyncio.to_thread(_delete_event)
-            return result
-        except Exception as e:
-            return f"Ошибка удаления: {str(e)}"
+            uid: UID события (мастер-события для повторяющихся серий)
+            scope: "this" - только одно вхождение, "following" - это и все
+                последующие вхождения (заводит новую серию с новым UID), "all" -
+                вся серия/разовое событие целиком. По умолчанию: "all".
+            occurrence_start: Исходные дата и время вхождения, которое редактируется.
+                Обязателен при scope != "all".
+            title, start, end, description, location: поля для изменения
+                (None - оставить как есть).
+            calendar_id: Id подключенного календаря. Обязателен, если подключено
+                больше одного.
 
-    async def get_upcoming_events(self, days: int = 90, format_type: str = "json") -> Union[str, Dict[str, Any]]:
+        Returns:
+            Dict[str, Any]: структурированный результат (см. _success/_error).
+            При scope="following" в результат добавляются "series_split": True,
+            "original_uid" и "new_uid" - хвост серии переносится в новое событие.
         """
-        Получить предстоящие события из календаря
-        
+        if scope not in ("this", "following", "all"):
+            return self._error(
+                INVALID_INPUT, f"Некорректный scope: '{scope}'. Допустимо: this, following, all."
+            )
+
+        if scope != "all" and occurrence_start is None:
+            return self._error(
+                INVALID_INPUT,
+                "Для scope='this'/'following' нужно указать occurrence_start "
+                "(дату и время исходного вхождения)."
+            )
+
+        calendar, resolved_id, error = self._resolve_calendar(calendar_id)
+        if error:
+            return error
+
+        try:
+            def _fetch():
+                return self._get_event_by_uid(calendar, uid)
+            caldav_event = await asyncio.to_thread(_fetch)
+        except Exception as e:
+            return self._error(CALDAV_ERROR, f"Ошибка поиска события: {str(e)}")
+
+        if not caldav_event:
+            return self._error(
+                EVENT_NOT_FOUND,
+                f"Событие с uid '{uid}' не найдено в календаре '{self.calendar_meta[resolved_id]['name']}'."
+            )
+
+        try:
+            master_vevent = caldav_event.icalendar_component
+
+            if scope == "all":
+                if title is not None:
+                    master_vevent.pop('summary', None)
+                    master_vevent.add('summary', title)
+                if start is not None:
+                    master_vevent.pop('dtstart', None)
+                    master_vevent.add('dtstart', start)
+                if end is not None:
+                    master_vevent.pop('dtend', None)
+                    master_vevent.add('dtend', end)
+                if description is not None:
+                    master_vevent.pop('description', None)
+                    if description:
+                        master_vevent.add('description', description)
+                if location is not None:
+                    master_vevent.pop('location', None)
+                    if location:
+                        master_vevent.add('location', location)
+
+                def _save_all():
+                    caldav_event.save()
+                await asyncio.to_thread(_save_all)
+
+                event_dict = self._vevent_dict(master_vevent, resolved_id)
+                return self._success(f"Событие '{event_dict['title']}' обновлено", event=event_dict)
+
+            if 'rrule' not in master_vevent:
+                return self._error(INVALID_INPUT, "Событие не повторяющееся, используйте scope='all'.")
+
+            if scope == "this":
+                return await self._update_this_occurrence(
+                    resolved_id, uid, caldav_event, master_vevent, occurrence_start,
+                    title, start, end, description, location
+                )
+
+            return await self._update_following_occurrences(
+                resolved_id, uid, caldav_event, master_vevent, occurrence_start,
+                title, start, end, description, location
+            )
+
+        except Exception as e:
+            return self._error(CALDAV_ERROR, f"Ошибка изменения события: {str(e)}")
+
+    async def _update_this_occurrence(self, calendar_id: str, uid: str, caldav_event, master_vevent,
+                                      occurrence_start: datetime.datetime,
+                                      title, start, end, description, location) -> Dict[str, Any]:
+        """scope='this': переопределить одно вхождение через RECURRENCE-ID override.
+
+        caldav's save(only_this_recurrence=True) сам заново ищет мастер-событие через
+        get_event_by_uid() - тот же REPORT-запрос, который CalDAV Яндекса отклоняет
+        (см. _get_event_by_uid). Поэтому мёржим override вручную в уже полученный
+        объект caldav_event (тот же алгоритм, что и caldav._incorporate_recurrence_into_parent),
+        вместо того чтобы полагаться на внутренний re-fetch caldav.
+        """
+        master_start = self._to_naive(master_vevent['dtstart'].dt)
+        master_end = self._to_naive(master_vevent['dtend'].dt) if 'dtend' in master_vevent else master_start
+        duration = master_end - master_start
+
+        new_start = start if start is not None else occurrence_start
+        new_end = end if end is not None else new_start + duration
+
+        override = icalendar.Event()
+        override.add('uid', uid)
+        override.add('recurrence-id', occurrence_start)
+        override.add('summary', title if title is not None else str(master_vevent.get('summary', '')))
+        override.add('dtstart', new_start)
+        override.add('dtend', new_end)
+
+        desc = description if description is not None else str(master_vevent.get('description', ''))
+        if desc:
+            override.add('description', desc)
+        loc = location if location is not None else str(master_vevent.get('location', ''))
+        if loc:
+            override.add('location', loc)
+
+        ical_instance = caldav_event.icalendar_instance
+        existing_idx = [
+            i for i, c in enumerate(ical_instance.subcomponents)
+            if isinstance(c, icalendar.Event) and 'recurrence-id' in c
+            and self._to_naive(c['recurrence-id'].dt) == occurrence_start
+        ]
+        if existing_idx:
+            ical_instance.subcomponents[existing_idx[0]] = override
+        else:
+            ical_instance.add_component(override)
+
+        def _save():
+            caldav_event.save()
+        await asyncio.to_thread(_save)
+
+        event_dict = self._vevent_dict(override, calendar_id, recurrence_id=occurrence_start)
+        return self._success(
+            f"Обновлено одно вхождение события '{event_dict['title']}'", event=event_dict, scope="this"
+        )
+
+    async def _update_following_occurrences(self, calendar_id: str, uid: str, caldav_event, master_vevent,
+                                             occurrence_start: datetime.datetime,
+                                             title, start, end, description, location) -> Dict[str, Any]:
+        """
+        scope='following': обрезать старую серию по UNTIL и завести новую серию
+        (новый UID) с обновлёнными полями, начиная с occurrence_start.
+        """
+        old_rrule = master_vevent.get('rrule')
+        master_start = self._to_naive(master_vevent['dtstart'].dt)
+        master_end = self._to_naive(master_vevent['dtend'].dt) if 'dtend' in master_vevent else master_start
+        duration = master_end - master_start
+
+        continuation_recurrence = self._rrule_to_recurrence_params(old_rrule)
+        if 'UNTIL' in old_rrule:
+            continuation_recurrence['until'] = self._to_naive(old_rrule['UNTIL'][0]).strftime('%d.%m.%Y')
+        elif 'COUNT' in old_rrule:
+            original_count = int(old_rrule['COUNT'][0])
+
+            def _count_before():
+                return len(recurring_ical_events.of(caldav_event.icalendar_instance).between(
+                    master_start, occurrence_start - datetime.timedelta(seconds=1)
+                ))
+            occurred_before = await asyncio.to_thread(_count_before)
+            continuation_recurrence['count'] = max(original_count - occurred_before, 1)
+
+        # Обрезаем старую серию по UNTIL - фиксирует прошлые вхождения под тем же UID
+        truncated_rrule = dict(old_rrule)
+        truncated_rrule.pop('COUNT', None)
+        truncated_rrule['UNTIL'] = [self._until_utc(occurrence_start - datetime.timedelta(seconds=1))]
+        master_vevent.pop('rrule')
+        master_vevent.add('rrule', truncated_rrule)
+
+        def _save_master():
+            caldav_event.save()
+        await asyncio.to_thread(_save_master)
+
+        new_title = title if title is not None else str(master_vevent.get('summary', ''))
+        new_start = start if start is not None else occurrence_start
+        new_end = end if end is not None else new_start + duration
+        new_description = description if description is not None else str(master_vevent.get('description', ''))
+        new_location = location if location is not None else str(master_vevent.get('location', ''))
+
+        create_result = await self.create_event(
+            new_title, new_start, new_end, new_description,
+            calendar_id=calendar_id, recurrence=continuation_recurrence
+        )
+        if not create_result.get('success'):
+            return create_result
+
+        new_uid = create_result['event']['uid']
+
+        if new_location:
+            location_result = await self.update_event(
+                new_uid, scope="all", location=new_location, calendar_id=calendar_id
+            )
+            if location_result.get('success'):
+                create_result = location_result
+
+        event_dict = create_result['event']
+        return self._success(
+            f"Серия разделена: вхождения до {occurrence_start.strftime('%d.%m.%Y %H:%M')} остались "
+            f"в исходной серии, начиная с этой даты действует новая серия '{event_dict['title']}'",
+            event=event_dict, scope="following", original_uid=uid, new_uid=new_uid
+        )
+
+    # ------------------------------------------------------------------
+    # Удаление событий
+    # ------------------------------------------------------------------
+
+    async def delete_event(self, event_uid: str, scope: str = "all",
+                           occurrence_start: Optional[datetime.datetime] = None,
+                           calendar_id: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Удалить событие (или его часть, если оно повторяющееся) по UID.
+
+        Args:
+            event_uid: UID события для удаления
+            scope: "this" - только одно вхождение, "following" - это и все
+                последующие вхождения, "all" - всё событие/вся серия целиком.
+                По умолчанию: "all".
+            occurrence_start: Дата и время вхождения, которое удаляется.
+                Обязателен при scope != "all".
+            calendar_id: Id подключенного календаря. Обязателен, если подключено
+                больше одного (без него операция больше не ищет по всем
+                подключенным календарям - это поведенческое отличие от прежней версии).
+
+        Returns:
+            Dict[str, Any]: структурированный результат (см. _success/_error).
+        """
+        if scope not in ("this", "following", "all"):
+            return self._error(
+                INVALID_INPUT, f"Некорректный scope: '{scope}'. Допустимо: this, following, all."
+            )
+
+        if scope != "all" and occurrence_start is None:
+            return self._error(
+                INVALID_INPUT, "Для scope='this'/'following' нужно указать occurrence_start."
+            )
+
+        calendar, resolved_id, error = self._resolve_calendar(calendar_id)
+        if error:
+            return error
+
+        try:
+            def _fetch():
+                return self._get_event_by_uid(calendar, event_uid)
+            caldav_event = await asyncio.to_thread(_fetch)
+        except Exception as e:
+            return self._error(CALDAV_ERROR, f"Ошибка поиска события: {str(e)}")
+
+        if not caldav_event:
+            return self._error(
+                EVENT_NOT_FOUND,
+                f"Событие с uid '{event_uid}' не найдено в календаре "
+                f"'{self.calendar_meta[resolved_id]['name']}'."
+            )
+
+        try:
+            master_vevent = caldav_event.icalendar_component
+            calendar_name = self.calendar_meta[resolved_id]["name"]
+
+            if scope == "all":
+                event_dict = self._vevent_dict(master_vevent, resolved_id)
+
+                def _delete():
+                    caldav_event.delete()
+                await asyncio.to_thread(_delete)
+
+                return self._success(
+                    f"Событие '{event_dict['title']}' успешно удалено из календаря '{calendar_name}'",
+                    event=event_dict
+                )
+
+            if 'rrule' not in master_vevent:
+                return self._error(INVALID_INPUT, "Событие не повторяющееся, используйте scope='all'.")
+
+            event_dict = self._vevent_dict(master_vevent, resolved_id, recurrence_id=occurrence_start)
+
+            if scope == "this":
+                self._add_exdate(master_vevent, occurrence_start)
+                self._remove_override(caldav_event.icalendar_instance, occurrence_start)
+                message = (
+                    f"Удалено одно вхождение события '{event_dict['title']}' "
+                    f"({occurrence_start.strftime('%d.%m.%Y %H:%M')})"
+                )
+            else:  # following
+                old_rrule = master_vevent.get('rrule')
+                truncated_rrule = dict(old_rrule)
+                truncated_rrule.pop('COUNT', None)
+                truncated_rrule['UNTIL'] = [self._until_utc(occurrence_start - datetime.timedelta(seconds=1))]
+                master_vevent.pop('rrule')
+                master_vevent.add('rrule', truncated_rrule)
+                self._remove_overrides_from(caldav_event.icalendar_instance, occurrence_start)
+                message = (
+                    f"Удалены вхождения события '{event_dict['title']}' начиная с "
+                    f"{occurrence_start.strftime('%d.%m.%Y %H:%M')}"
+                )
+
+            def _save():
+                caldav_event.save()
+            await asyncio.to_thread(_save)
+
+            return self._success(message, event=event_dict, scope=scope)
+
+        except Exception as e:
+            return self._error(CALDAV_ERROR, f"Ошибка удаления: {str(e)}")
+
+    # ------------------------------------------------------------------
+    # Получение событий
+    # ------------------------------------------------------------------
+
+    async def get_upcoming_events(self, days: int = 90, format_type: str = "json",
+                                  calendar_id: Optional[str] = None) -> Union[str, Dict[str, Any]]:
+        """
+        Получить предстоящие события из календаря. Повторяющиеся события
+        разворачиваются в конкретные вхождения в пределах диапазона дат.
+
         Args:
             days (int): Количество дней для просмотра предстоящих событий. По умолчанию: 90.
             format_type (str): Формат вывода: "text" или "json". По умолчанию: "json".
-            
+            calendar_id (str, optional): Id подключенного календаря, из которого взять события.
+                Если не указан, события собираются из всех подключенных календарей.
+
         Returns:
             Union[str, Dict[str, Any]]: Форматированный текст или JSON со списком событий, или сообщение об ошибке
         """
-        if not self.caldav_calendar:
-            return "CalDAV не настроен"
-        
-        import asyncio    
+        if calendar_id:
+            if calendar_id not in self.active_calendar_ids:
+                error_msg = (
+                    f"Календарь с id '{calendar_id}' не подключен. "
+                    f"Подключите его через connect_calendar или выберите id из list_connected_calendars."
+                )
+                return {"error": error_msg} if format_type.lower() == "json" else error_msg
+            target_ids = [calendar_id]
+        else:
+            if not self.active_calendar_ids:
+                error_msg = (
+                    "Нет подключенных календарей. Используйте list_calendars и connect_calendar, "
+                    "чтобы выбрать календарь для работы."
+                )
+                return {"error": error_msg} if format_type.lower() == "json" else error_msg
+            target_ids = list(self.active_calendar_ids)
+
         try:
             # Вычисляем даты начала и конца периода
             start = datetime.datetime.now()
             end = start + datetime.timedelta(days=days)
-            
+
             # Выполняем синхронные операции в отдельном потоке
             def _get_events():
-                # Получаем события за указанный период
-                events = self.caldav_calendar.date_search(
-                    start=start,
-                    end=end
-                )
-                
-                if not events:
-                    return []
-                
-                # Список для хранения данных событий
                 events_data = []
-                
-                for event in events:
-                    try:
-                        # Получить полные данные события
-                        event_data = self._parse_ical_event(event.data)
-                        
-                        # Получаем URL события (для обновления/удаления) - преобразуем в строку
-                        event_data["url"] = str(event.url)
-                        
-                        events_data.append(event_data)
-                    except Exception as e:
-                        print(f"Ошибка при обработке события: {str(e)}")
-                        continue
-                
+
+                for cid in target_ids:
+                    calendar = self.available_calendars[cid]
+                    events = calendar.date_search(start=start, end=end)
+
+                    for event in events:
+                        try:
+                            parsed = icalendar.Calendar.from_ical(event.data)
+                            occurrences = recurring_ical_events.of(parsed).between(start, end)
+
+                            for occ in occurrences:
+                                event_data = self._vevent_dict(occ, cid)
+                                event_data["url"] = str(event.url)
+                                events_data.append(event_data)
+                        except Exception as e:
+                            print(f"Ошибка при обработке события: {str(e)}")
+                            continue
+
                 return events_data
-            
+
             # Выполняем в отдельном потоке, чтобы не блокировать асинхронный контекст
             events_data = await asyncio.to_thread(_get_events)
-            
+
             if not events_data:
                 if format_type.lower() == "json":
                     return {"events": [], "count": 0}
                 return "Нет предстоящих событий"
-            
+
             # Сортируем события по дате начала
-            events_data.sort(key=lambda x: x.get('start_time', ''))
-            
+            events_data.sort(key=lambda x: x.get('start_time') or '')
+
             if format_type.lower() == "json":
                 return {
                     "events": events_data,
@@ -298,21 +969,22 @@ END:VCALENDAR"""
                 for event in events_data:
                     event_str = f"📅 {event.get('title', 'Без названия')}\n"
                     event_str += f"   ID: {event.get('uid', 'Нет ID')}\n"
+                    event_str += f"   Календарь: {event.get('calendar_name', 'Неизвестно')}\n"
                     event_str += f"   Начало: {event.get('start_display', 'Не указано')}\n"
-                    
-                    if 'end_display' in event:
+
+                    if event.get('end_display'):
                         event_str += f"   Окончание: {event['end_display']}\n"
-                    
-                    if 'description' in event and event['description']:
+
+                    if event.get('description'):
                         event_str += f"   Описание: {event['description']}\n"
-                    
-                    if 'location' in event and event['location']:
+
+                    if event.get('location'):
                         event_str += f"   Место: {event['location']}\n"
-                    
+
                     result.append(event_str)
-                
+
                 return "\n".join(result) if result else "Нет предстоящих событий"
-            
+
         except Exception as e:
             error_msg = f"Ошибка при получении событий: {str(e)}"
             if format_type.lower() == "json":
