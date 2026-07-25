@@ -150,6 +150,7 @@ async def create_calendar_event(
     description: str = "",
     calendar_id: Optional[str] = None,
     recurrence: Optional[Dict[str, Any]] = None,
+    attendees: Optional[List[str]] = None,
     ctx: Context = None
 ) -> str:
     """
@@ -168,6 +169,15 @@ async def create_calendar_event(
                     {"freq": "DAILY"|"WEEKLY"|"MONTHLY", "interval"?: int,
                      "byweekday"?: ["mon".."sun", ...], "until"?: "ДД.ММ.ГГГГ", "count"?: int}.
                     "until" и "count" взаимоисключающие. Если не задан - событие разовое.
+        attendees (List[str], optional): Участники - email или ФИО (резолвится через
+                    адресную книгу Яндекса). Если хоть один не резолвится однозначно -
+                    событие НЕ создаётся, возвращается ATTENDEE_AMBIGUOUS/ATTENDEE_NOT_FOUND
+                    с вариантами. ВАЖНО (поведенческое правило, не ограничение этого
+                    инструмента): указание attendees означает реальную отправку CalDAV-
+                    приглашений этим людям. Прежде чем вызывать этот tool с непустым
+                    attendees, нужно явно проговорить список приглашаемых пользователю и
+                    получить его подтверждение - не вызывать с attendees "на всякий случай"
+                    или по догадке.
         ctx (Context): Контекст MCP, предоставляемый автоматически.
 
     Returns:
@@ -193,7 +203,9 @@ async def create_calendar_event(
     end = start + datetime.timedelta(minutes=duration_minutes)
 
     try:
-        result = await calendar_event.create_event(title, start, end, description, calendar_id, recurrence)
+        result = await calendar_event.create_event(
+            title, start, end, description, calendar_id, recurrence, attendees
+        )
 
         if ctx:
             if result.get("success"):
@@ -223,6 +235,7 @@ async def update_calendar_event(
     description: Optional[str] = None,
     location: Optional[str] = None,
     calendar_id: Optional[str] = None,
+    attendees: Optional[List[str]] = None,
     ctx: Context = None
 ) -> str:
     """
@@ -246,6 +259,13 @@ async def update_calendar_event(
         location (str, optional): Новое место/ссылка на встречу.
         calendar_id (str, optional): Id подключенного календаря. Обязателен, если
                     подключено больше одного.
+        attendees (List[str], optional): Новый список участников (email или ФИО).
+                    None - не менять (при scope="this"/"following" участники наследуются
+                    от текущего состояния); пустой список - убрать всех участников.
+                    То же поведенческое правило, что у create_calendar_event: указание
+                    непустого attendees означает реальную отправку CalDAV-приглашений -
+                    список нужно проговорить и получить подтверждение пользователя
+                    заранее, не вызывать по догадке.
         ctx (Context): Контекст MCP, предоставляемый автоматически.
 
     Returns:
@@ -292,7 +312,7 @@ async def update_calendar_event(
         result = await calendar_event.update_event(
             uid, scope=scope, occurrence_start=occurrence_start,
             title=title, start=start, end=end, description=description,
-            location=location, calendar_id=calendar_id
+            location=location, calendar_id=calendar_id, attendees=attendees
         )
 
         if ctx:
@@ -608,6 +628,69 @@ async def find_free_slots(
 
     if ctx and "error" in result:
         await ctx.error(result.get("error", ""))
+
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def search_contact(name_query: str, ctx: Context = None) -> str:
+    """
+    Найти контакты в адресной книге Яндекса по подстроке ФИО (или email, если по
+    имени ничего не нашлось). Результат можно использовать для уточнения email
+    перед вызовом create_calendar_event/update_calendar_event с attendees.
+
+    Args:
+        name_query (str): Строка поиска (ФИО или его часть).
+        ctx (Context): Контекст MCP, предоставляемый автоматически.
+
+    Returns:
+        str: JSON вида {"matches": [{"name","email"}, ...], "count": N} либо
+             {"error_code": "...", "error": "..."}.
+    """
+    if ctx:
+        await ctx.info(f"Поиск контакта: {name_query}")
+
+    if not calendar_event.caldav_client:
+        error_msg = "Ошибка: не удалось подключиться к Яндекс Календарю. Проверьте учетные данные."
+        if ctx:
+            await ctx.error(error_msg)
+        return error_msg
+
+    result = await calendar_event.search_contact(name_query)
+
+    if ctx and "error" in result:
+        await ctx.error(result.get("error", ""))
+
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def set_contact_override(name: str, email: str, ctx: Context = None) -> str:
+    """
+    Сохранить ручное сопоставление ФИО -> email - для людей, которых нет в
+    адресной книге Яндекса, или чтобы один раз разрешить неоднозначность
+    (несколько тёзок) и больше не переспрашивать. Не отправляет ничего в CardDAV,
+    только локальный файл (contacts_override.json).
+
+    Args:
+        name (str): ФИО (или его вариант), как его будут называть в attendees.
+        email (str): Email, который нужно использовать для этого имени.
+        ctx (Context): Контекст MCP, предоставляемый автоматически.
+
+    Returns:
+        str: JSON вида {"success": true, "message": "...", "override": {...}} либо
+             {"success": false, "error_code": "...", "error": "..."}.
+    """
+    if ctx:
+        await ctx.info(f"Сохранение сопоставления контакта: {name} -> {email}")
+
+    result = calendar_event.set_contact_override(name, email)
+
+    if ctx:
+        if result.get("success"):
+            await ctx.info(result.get("message", ""))
+        else:
+            await ctx.error(result.get("error", ""))
 
     return json.dumps(result, ensure_ascii=False, indent=2)
 
