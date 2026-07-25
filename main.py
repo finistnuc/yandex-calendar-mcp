@@ -18,6 +18,11 @@ MCP-сервер для Яндекс Календаря
    set_working_hours_override)
 8. Поиск свободных окон нужной продолжительности с учётом рабочих часов и
    занятости в календарях (find_free_slots)
+9. Поиск участников по ФИО через адресную книгу Яндекса и добавление их в события
+   (search_contact, set_contact_override, attendees у create/update)
+10. Ссылки на созвон через Yandex Telemost - постоянная для серий, новая
+    уникальная для разовых онлайн-встреч (create_telemost_conference,
+    location/online у create_calendar_event)
 
 Сервер использует библиотеку FastMCP для организации взаимодействия
 с Claude через Model Context Protocol.
@@ -51,6 +56,10 @@ load_dotenv()
 CALDAV_URL = os.getenv("YANDEX_CALDAV_URL", "https://caldav.yandex.ru")
 USERNAME = os.getenv("YANDEX_USERNAME")
 PASSWORD = os.getenv("YANDEX_PASSWORD")
+# Отдельный OAuth-токен для Yandex Telemost API (не пароль приложения) - см. README
+TELEMOST_OAUTH_TOKEN = os.getenv("TELEMOST_OAUTH_TOKEN")
+# Постоянная личная комната для повторяющихся серий (используется, если явно не задан location)
+TELEMOST_PERSONAL_LINK = os.getenv("TELEMOST_PERSONAL_LINK")
 
 # Инициализация FastMCP сервера
 mcp = FastMCP("yandex-calendar")
@@ -59,7 +68,9 @@ mcp = FastMCP("yandex-calendar")
 calendar_event = YandexCalendarEvents(
     caldav_url=CALDAV_URL,
     username=USERNAME,
-    password=PASSWORD
+    password=PASSWORD,
+    telemost_oauth_token=TELEMOST_OAUTH_TOKEN,
+    telemost_personal_link=TELEMOST_PERSONAL_LINK
 )
 
 
@@ -151,6 +162,8 @@ async def create_calendar_event(
     calendar_id: Optional[str] = None,
     recurrence: Optional[Dict[str, Any]] = None,
     attendees: Optional[List[str]] = None,
+    location: Optional[str] = None,
+    online: bool = False,
     ctx: Context = None
 ) -> str:
     """
@@ -178,6 +191,14 @@ async def create_calendar_event(
                     attendees, нужно явно проговорить список приглашаемых пользователю и
                     получить его подтверждение - не вызывать с attendees "на всякий случай"
                     или по догадке.
+        location (str, optional): Место/ссылка на встречу. Если задано - используется
+                    как есть, online игнорируется.
+        online (bool): Если True и location не задан - подставить ссылку на созвон:
+                    для повторяющегося события - постоянная личная комната
+                    (TELEMOST_PERSONAL_LINK из .env), для разового - новая уникальная
+                    ссылка через Yandex Telemost (см. create_telemost_conference).
+                    Если Telemost не настроен/недоступен - событие всё равно создаётся,
+                    без ссылки, но в ответе появится "conference_warning".
         ctx (Context): Контекст MCP, предоставляемый автоматически.
 
     Returns:
@@ -204,7 +225,8 @@ async def create_calendar_event(
 
     try:
         result = await calendar_event.create_event(
-            title, start, end, description, calendar_id, recurrence, attendees
+            title, start, end, description, calendar_id, recurrence, attendees,
+            location, online
         )
 
         if ctx:
@@ -689,6 +711,39 @@ async def set_contact_override(name: str, email: str, ctx: Context = None) -> st
     if ctx:
         if result.get("success"):
             await ctx.info(result.get("message", ""))
+        else:
+            await ctx.error(result.get("error", ""))
+
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def create_telemost_conference(ctx: Context = None) -> str:
+    """
+    Создать новую видеовстречу через Yandex Telemost API (без привязки к событию
+    календаря - разовый вызов, чтобы получить ссылку заранее). Для автоматической
+    подстановки ссылки при создании события проще использовать online=True у
+    create_calendar_event - этот tool полезен, если ссылка нужна отдельно от события.
+
+    Требует TELEMOST_OAUTH_TOKEN в .env (отдельный OAuth-токен, не пароль
+    приложения, которым работают CalDAV/CardDAV - см. README для инструкции).
+
+    Args:
+        ctx (Context): Контекст MCP, предоставляемый автоматически.
+
+    Returns:
+        str: JSON вида {"success": true, "id": "...", "join_url": "..."} либо
+             {"success": false, "error_code": "TELEMOST_NOT_CONFIGURED"|"TELEMOST_API_ERROR",
+              "error": "..."}.
+    """
+    if ctx:
+        await ctx.info("Создание видеовстречи через Telemost")
+
+    result = await calendar_event.create_telemost_conference()
+
+    if ctx:
+        if result.get("success"):
+            await ctx.info(f"Создана встреча: {result.get('join_url')}")
         else:
             await ctx.error(result.get("error", ""))
 
