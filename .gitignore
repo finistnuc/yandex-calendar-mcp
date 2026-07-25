@@ -74,3 +74,6 @@ connected_calendars.json
 
 # Личный график рабочих часов (специфично для пользователя, см. working_hours.example.yaml)
 working_hours.yaml
+
+# Ручные сопоставления ФИО -> email (личные данные, см. contacts_override.example.json)
+contacts_override.json

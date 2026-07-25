@@ -68,6 +68,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 from caldav.lib.error import NotFoundError as CalDAVNotFoundError
 from working_hours import WorkingHours
+from yandex_contacts import YandexContacts
 
 # Коды ошибок структурированного результата (см. YandexCalendarEvents._error)
 CALENDAR_NOT_CONNECTED = "CALENDAR_NOT_CONNECTED"
@@ -76,6 +77,9 @@ CALENDAR_AMBIGUOUS = "CALENDAR_AMBIGUOUS"
 EVENT_NOT_FOUND = "EVENT_NOT_FOUND"
 INVALID_INPUT = "INVALID_INPUT"
 CALDAV_ERROR = "CALDAV_ERROR"
+ATTENDEE_AMBIGUOUS = "ATTENDEE_AMBIGUOUS"
+ATTENDEE_NOT_FOUND = "ATTENDEE_NOT_FOUND"
+CARDDAV_ERROR = "CARDDAV_ERROR"
 
 
 class YandexCalendarEvents:
@@ -95,7 +99,8 @@ class YandexCalendarEvents:
 
     def __init__(self, caldav_url: str = None,
                  username: str = None, password: str = None,
-                 state_file: str = None, working_hours_file: str = None):
+                 state_file: str = None, working_hours_file: str = None,
+                 contacts_override_file: str = None):
         self.caldav_url = caldav_url
         self.username = username
         self.password = password
@@ -117,6 +122,9 @@ class YandexCalendarEvents:
 
         # Рабочие часы (недельный шаблон + точечные исключения по датам)
         self.working_hours = WorkingHours(working_hours_file)
+
+        # Контакты Яндекса через CardDAV (поиск по ФИО для участников событий)
+        self.contacts = YandexContacts(username, password, override_file=contacts_override_file)
 
         if caldav_url and username and password:
             self._init_caldav()
@@ -372,6 +380,32 @@ class YandexCalendarEvents:
         """
         return local_naive.replace(tzinfo=cls._ACCOUNT_TZ).astimezone(datetime.timezone.utc)
 
+    @staticmethod
+    def _extract_attendees(vevent) -> List[Dict[str, str]]:
+        """Достать участников (ATTENDEE) из icalendar VEVENT-компонента как [{"name","email"}]."""
+        raw = vevent.get('attendee')
+        if raw is None:
+            return []
+        items = raw if isinstance(raw, list) else [raw]
+        result = []
+        for item in items:
+            email = str(item).replace('mailto:', '').replace('MAILTO:', '')
+            name = item.params.get('CN', email)
+            result.append({"name": name, "email": email})
+        return result
+
+    def _apply_attendees(self, vevent, resolved_attendees: List[Dict[str, str]]):
+        """Проставить ORGANIZER (аккаунт) и ATTENDEE (резолвленные участники) на VEVENT."""
+        vevent.pop('organizer', None)
+        vevent.add('organizer', icalendar.vCalAddress.new(self.username))
+
+        vevent.pop('attendee', None)
+        for attendee in resolved_attendees:
+            vevent.add('attendee', icalendar.vCalAddress.new(
+                attendee["email"], cn=attendee["name"],
+                role="REQ-PARTICIPANT", partstat="NEEDS-ACTION", rsvp=True
+            ))
+
     def _vevent_dict(self, vevent, calendar_id: str,
                      recurrence_id: Optional[datetime.datetime] = None) -> Dict[str, Any]:
         """Собрать словарь события из icalendar VEVENT-компонента."""
@@ -394,6 +428,7 @@ class YandexCalendarEvents:
             "calendar_name": self.calendar_meta[calendar_id]["name"],
             "is_recurring": ('rrule' in vevent) or (recurrence_id is not None),
             "recurrence_id": recurrence_id.isoformat() if recurrence_id else None,
+            "attendees": self._extract_attendees(vevent),
         }
 
     def _build_rrule(self, recurrence: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
@@ -498,7 +533,8 @@ class YandexCalendarEvents:
     async def create_event(self, title: str, start: datetime.datetime,
                            end: datetime.datetime, description: str = "",
                            calendar_id: Optional[str] = None,
-                           recurrence: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                           recurrence: Optional[Dict[str, Any]] = None,
+                           attendees: Optional[List[str]] = None) -> Dict[str, Any]:
         """
         Создать новое событие через CalDAV
 
@@ -513,6 +549,8 @@ class YandexCalendarEvents:
                 {"freq": "DAILY"|"WEEKLY"|"MONTHLY", "interval"?: int,
                  "byweekday"?: ["mon".."sun"], "until"?: "ДД.ММ.ГГГГ", "count"?: int}
                 "until" и "count" взаимоисключающие. Если не задан - событие разовое.
+            attendees: Список участников (email или ФИО, резолвится через адресную
+                книгу). Если хоть один не резолвится однозначно - событие НЕ создаётся.
 
         Returns:
             Dict[str, Any]: {"success": True, "message": ..., "event": {...}} либо
@@ -528,6 +566,12 @@ class YandexCalendarEvents:
             if rrule_error:
                 return rrule_error
 
+        resolved_attendees = None
+        if attendees:
+            resolved_attendees, attendees_error = await self._resolve_attendees(attendees)
+            if attendees_error:
+                return attendees_error
+
         event_uid = f"{datetime.datetime.now().timestamp()}@yandex.ru"
 
         vevent = icalendar.Event()
@@ -539,6 +583,8 @@ class YandexCalendarEvents:
             vevent.add('description', description)
         if rrule:
             vevent.add('rrule', rrule)
+        if resolved_attendees:
+            self._apply_attendees(vevent, resolved_attendees)
 
         ical = icalendar.Calendar()
         ical.add('version', '2.0')
@@ -572,7 +618,8 @@ class YandexCalendarEvents:
                            end: Optional[datetime.datetime] = None,
                            description: Optional[str] = None,
                            location: Optional[str] = None,
-                           calendar_id: Optional[str] = None) -> Dict[str, Any]:
+                           calendar_id: Optional[str] = None,
+                           attendees: Optional[List[str]] = None) -> Dict[str, Any]:
         """
         Изменить существующее событие.
 
@@ -587,6 +634,9 @@ class YandexCalendarEvents:
                 (None - оставить как есть).
             calendar_id: Id подключенного календаря. Обязателен, если подключено
                 больше одного.
+            attendees: Новый список участников (email или ФИО). None - не менять
+                (для scope="this"/"following" участники наследуются от текущего
+                состояния события/серии); пустой список - убрать всех участников.
 
         Returns:
             Dict[str, Any]: структурированный результат (см. _success/_error).
@@ -622,6 +672,12 @@ class YandexCalendarEvents:
                 f"Событие с uid '{uid}' не найдено в календаре '{self.calendar_meta[resolved_id]['name']}'."
             )
 
+        resolved_attendees: Optional[List[Dict[str, str]]] = None
+        if attendees is not None:
+            resolved_attendees, attendees_error = await self._resolve_attendees(attendees)
+            if attendees_error:
+                return attendees_error
+
         try:
             master_vevent = caldav_event.icalendar_component
 
@@ -643,6 +699,8 @@ class YandexCalendarEvents:
                     master_vevent.pop('location', None)
                     if location:
                         master_vevent.add('location', location)
+                if resolved_attendees is not None:
+                    self._apply_attendees(master_vevent, resolved_attendees)
 
                 def _save_all():
                     caldav_event.save()
@@ -657,12 +715,12 @@ class YandexCalendarEvents:
             if scope == "this":
                 return await self._update_this_occurrence(
                     resolved_id, uid, caldav_event, master_vevent, occurrence_start,
-                    title, start, end, description, location
+                    title, start, end, description, location, resolved_attendees
                 )
 
             return await self._update_following_occurrences(
                 resolved_id, uid, caldav_event, master_vevent, occurrence_start,
-                title, start, end, description, location
+                title, start, end, description, location, resolved_attendees
             )
 
         except Exception as e:
@@ -670,7 +728,8 @@ class YandexCalendarEvents:
 
     async def _update_this_occurrence(self, calendar_id: str, uid: str, caldav_event, master_vevent,
                                       occurrence_start: datetime.datetime,
-                                      title, start, end, description, location) -> Dict[str, Any]:
+                                      title, start, end, description, location,
+                                      resolved_attendees: Optional[List[Dict[str, str]]]) -> Dict[str, Any]:
         """scope='this': переопределить одно вхождение через RECURRENCE-ID override.
 
         caldav's save(only_this_recurrence=True) сам заново ищет мастер-событие через
@@ -700,6 +759,17 @@ class YandexCalendarEvents:
         if loc:
             override.add('location', loc)
 
+        # Override - самостоятельный VEVENT, полностью заменяющий это вхождение: если не
+        # задать участников явно, они не "унаследуются" от мастера автоматически (в отличие
+        # от title/description/location, читаемых с master_vevent построчно) - поэтому здесь
+        # явно копируем текущих участников мастера, если для этого вхождения не передали свои
+        occurrence_attendees = (
+            resolved_attendees if resolved_attendees is not None
+            else self._extract_attendees(master_vevent)
+        )
+        if occurrence_attendees:
+            self._apply_attendees(override, occurrence_attendees)
+
         ical_instance = caldav_event.icalendar_instance
         existing_idx = [
             i for i, c in enumerate(ical_instance.subcomponents)
@@ -722,7 +792,8 @@ class YandexCalendarEvents:
 
     async def _update_following_occurrences(self, calendar_id: str, uid: str, caldav_event, master_vevent,
                                              occurrence_start: datetime.datetime,
-                                             title, start, end, description, location) -> Dict[str, Any]:
+                                             title, start, end, description, location,
+                                             resolved_attendees: Optional[List[Dict[str, str]]]) -> Dict[str, Any]:
         """
         scope='following': обрезать старую серию по UNTIL и завести новую серию
         (новый UID) с обновлёнными полями, начиная с occurrence_start.
@@ -762,9 +833,18 @@ class YandexCalendarEvents:
         new_description = description if description is not None else str(master_vevent.get('description', ''))
         new_location = location if location is not None else str(master_vevent.get('location', ''))
 
+        # Как и для scope="this": продолжающаяся серия не наследует участников автоматически
+        # (create_event строит новое событие с нуля), поэтому переносим их явно, если для
+        # разделения не задали новых участников
+        if resolved_attendees is not None:
+            new_attendees = [a["email"] for a in resolved_attendees]
+        else:
+            existing = self._extract_attendees(master_vevent)
+            new_attendees = [a["email"] for a in existing] if existing else None
+
         create_result = await self.create_event(
             new_title, new_start, new_end, new_description,
-            calendar_id=calendar_id, recurrence=continuation_recurrence
+            calendar_id=calendar_id, recurrence=continuation_recurrence, attendees=new_attendees
         )
         if not create_result.get('success'):
             return create_result
@@ -1172,3 +1252,82 @@ class YandexCalendarEvents:
             for s, e in slots
         ]
         return {"slots": slot_dicts, "count": len(slot_dicts)}
+
+    # ------------------------------------------------------------------
+    # Контакты и участники событий
+    # ------------------------------------------------------------------
+
+    async def search_contact(self, name_query: str) -> Dict[str, Any]:
+        """
+        Найти контакты в адресной книге Яндекса по подстроке ФИО (или email,
+        если по имени ничего не нашлось).
+
+        Args:
+            name_query: Строка поиска (ФИО или его часть)
+
+        Returns:
+            Dict[str, Any]: {"matches": [{"name","email"}, ...], "count": N}
+                либо структурированная ошибка (_error(CARDDAV_ERROR, ...)).
+        """
+        try:
+            matches = await self.contacts.search_contact(name_query)
+        except Exception as e:
+            return self._error(CARDDAV_ERROR, f"Ошибка поиска контакта: {str(e)}")
+
+        return {"matches": matches, "count": len(matches)}
+
+    def set_contact_override(self, name: str, email: str) -> Dict[str, Any]:
+        """
+        Сохранить ручное сопоставление ФИО -> email - для людей, которых нет в
+        адресной книге, или чтобы один раз разрешить неоднозначность (несколько
+        тёзок) на будущее. Не обращается к CardDAV.
+
+        Args:
+            name: ФИО (или его вариант), как его будут называть в attendees
+            email: Email, который нужно использовать для этого имени
+
+        Returns:
+            Dict[str, Any]: структурированный результат (см. _success/_error).
+        """
+        if '@' not in email:
+            return self._error(INVALID_INPUT, f"'{email}' не похоже на email.")
+
+        self.contacts.set_override(name, email)
+        return self._success(
+            f"Сопоставление '{name}' -> '{email}' сохранено", override={"name": name, "email": email}
+        )
+
+    async def _resolve_attendees(self, attendees: List[str]) -> Tuple[Optional[List[Dict[str, str]]], Optional[Dict[str, Any]]]:
+        """
+        Резолвит список участников (email или ФИО) в конкретные {"name","email"}.
+        Прерывается на первом же не однозначно резолвящемся элементе - ничего не
+        создаётся/не меняется частично, если хоть один участник не резолвится.
+
+        Returns:
+            Tuple[resolved, error]: resolved заполнен, если все участники
+            резолвятся однозначно, иначе error (ATTENDEE_AMBIGUOUS/ATTENDEE_NOT_FOUND).
+        """
+        resolved: List[Dict[str, str]] = []
+        for entry in attendees:
+            try:
+                result = await self.contacts.resolve_attendee(entry)
+            except Exception as e:
+                return None, self._error(CARDDAV_ERROR, f"Ошибка резолвинга участника '{entry}': {str(e)}")
+
+            if result["status"] == "not_found":
+                return None, self._error(
+                    ATTENDEE_NOT_FOUND,
+                    f"Участник '{entry}' не найден в адресной книге. Используйте search_contact "
+                    f"для поиска или set_contact_override, чтобы задать email вручную.",
+                    attendee=entry
+                )
+            if result["status"] == "ambiguous":
+                return None, self._error(
+                    ATTENDEE_AMBIGUOUS,
+                    f"Участник '{entry}' неоднозначен: найдено несколько контактов. "
+                    f"Уточните email напрямую или сохраните выбор через set_contact_override.",
+                    attendee=entry, candidates=result["candidates"]
+                )
+            resolved.append({"name": result["name"], "email": result["email"]})
+
+        return resolved, None
