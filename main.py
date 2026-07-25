@@ -14,6 +14,10 @@ MCP-сервер для Яндекс Календаря
 5. Просмотр всех календарей аккаунта (list_calendars)
 6. Подключение/отключение календарей, с которыми работает сервер
    (connect_calendar, disconnect_calendar, list_connected_calendars)
+7. Просмотр рабочих часов и точечные исключения из графика (get_working_hours,
+   set_working_hours_override)
+8. Поиск свободных окон нужной продолжительности с учётом рабочих часов и
+   занятости в календарях (find_free_slots)
 
 Сервер использует библиотеку FastMCP для организации взаимодействия
 с Claude через Model Context Protocol.
@@ -35,7 +39,7 @@ MCP-сервер для Яндекс Календаря
 import os
 import json
 import datetime
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP, Context
 from yandex_calendar_events2 import YandexCalendarEvents
@@ -72,6 +76,20 @@ def _parse_date_time(date_str: str, time_str: str) -> datetime.datetime:
         raise ValueError(
             f"Ошибка формата даты или времени: {str(e)}. "
             f"Используйте формат ДД.ММ.ГГГГ для даты и ЧЧ:ММ для времени."
+        ) from e
+
+
+def _parse_date(date_str: str) -> datetime.date:
+    """
+    Разобрать дату в формате ДД.ММ.ГГГГ в date.
+    Бросает ValueError с понятным сообщением при некорректном формате.
+    """
+    try:
+        day, month, year = map(int, date_str.split('.'))
+        return datetime.date(year, month, day)
+    except ValueError as e:
+        raise ValueError(
+            f"Ошибка формата даты: {str(e)}. Используйте формат ДД.ММ.ГГГГ."
         ) from e
 
 
@@ -478,6 +496,121 @@ async def disconnect_calendar(calendar_id: str, ctx: Context = None) -> str:
             await ctx.error(result)
 
     return result
+
+
+@mcp.tool()
+async def get_working_hours(date_from: str, date_to: str, ctx: Context = None) -> str:
+    """
+    Получить эффективный график работы (недельный шаблон + применённые точечные
+    исключения) на диапазон дат.
+
+    Args:
+        date_from (str): Начало диапазона (ДД.ММ.ГГГГ).
+        date_to (str): Конец диапазона, включительно (ДД.ММ.ГГГГ).
+        ctx (Context): Контекст MCP, предоставляемый автоматически.
+
+    Returns:
+        str: JSON вида {"date_from", "date_to", "days": {"ГГГГ-ММ-ДД": [["09:00","18:00"], ...]}}
+             либо {"error_code": "...", "error": "..."}.
+    """
+    if ctx:
+        await ctx.info(f"Получение рабочих часов с {date_from} по {date_to}")
+
+    try:
+        d_from = _parse_date(date_from)
+        d_to = _parse_date(date_to)
+    except ValueError as e:
+        if ctx:
+            await ctx.error(str(e))
+        return str(e)
+
+    result = calendar_event.get_working_hours(d_from, d_to)
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def set_working_hours_override(date: str, intervals: List[List[str]], ctx: Context = None) -> str:
+    """
+    Задать точечное исключение из недельного шаблона рабочих часов на конкретную
+    дату (укороченный день, отпуск, внеплановый выходной). Не меняет сам шаблон
+    (он редактируется вручную в working_hours.yaml).
+
+    Args:
+        date (str): Дата исключения (ДД.ММ.ГГГГ).
+        intervals (List[List[str]]): Список интервалов [["09:00","13:00"], ...] в формате ЧЧ:ММ.
+                    Пустой список означает выходной день.
+        ctx (Context): Контекст MCP, предоставляемый автоматически.
+
+    Returns:
+        str: JSON вида {"success": true, "message": "...", "override": {...}} либо
+             {"success": false, "error_code": "...", "error": "..."}.
+    """
+    if ctx:
+        await ctx.info(f"Изменение рабочих часов на {date}: {intervals}")
+
+    try:
+        d = _parse_date(date)
+    except ValueError as e:
+        if ctx:
+            await ctx.error(str(e))
+        return str(e)
+
+    result = calendar_event.set_working_hours_override(d, intervals)
+
+    if ctx:
+        if result.get("success"):
+            await ctx.info(result.get("message", ""))
+        else:
+            await ctx.error(result.get("error", ""))
+
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def find_free_slots(
+    date_from: str,
+    date_to: str,
+    duration_minutes: int,
+    calendar_ids: Optional[List[str]] = None,
+    ctx: Context = None
+) -> str:
+    """
+    Найти свободные окна нужной продолжительности: рабочие часы (из
+    get_working_hours) минус занятые интервалы в календарях.
+
+    Args:
+        date_from (str): Начало диапазона поиска (ДД.ММ.ГГГГ).
+        date_to (str): Конец диапазона поиска, включительно (ДД.ММ.ГГГГ).
+        duration_minutes (int): Минимальная продолжительность окна в минутах.
+        calendar_ids (List[str], optional): Id календарей для проверки занятости.
+                    Если не заданы, используются все подключенные календари.
+        ctx (Context): Контекст MCP, предоставляемый автоматически.
+
+    Returns:
+        str: JSON вида {"slots": [{"start_time","start_display","end_time","end_display"}, ...],
+             "count": N} - максимальные свободные окна (не нарезанные по duration_minutes),
+             либо {"error_code": "...", "error": "..."}.
+    """
+    if ctx:
+        await ctx.info(
+            f"Поиск свободных окон от {duration_minutes} мин. с {date_from} по {date_to}"
+        )
+
+    try:
+        d_from = _parse_date(date_from)
+        d_to = _parse_date(date_to)
+    except ValueError as e:
+        if ctx:
+            await ctx.error(str(e))
+        return str(e)
+
+    result = await calendar_event.find_free_slots(d_from, d_to, duration_minutes, calendar_ids)
+
+    if ctx and "error" in result:
+        await ctx.error(result.get("error", ""))
+
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
 
 if __name__ == "__main__":
     mcp.run(transport='stdio')

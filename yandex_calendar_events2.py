@@ -67,6 +67,7 @@ import recurring_ical_events
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 from caldav.lib.error import NotFoundError as CalDAVNotFoundError
+from working_hours import WorkingHours
 
 # Коды ошибок структурированного результата (см. YandexCalendarEvents._error)
 CALENDAR_NOT_CONNECTED = "CALENDAR_NOT_CONNECTED"
@@ -94,7 +95,7 @@ class YandexCalendarEvents:
 
     def __init__(self, caldav_url: str = None,
                  username: str = None, password: str = None,
-                 state_file: str = None):
+                 state_file: str = None, working_hours_file: str = None):
         self.caldav_url = caldav_url
         self.username = username
         self.password = password
@@ -113,6 +114,9 @@ class YandexCalendarEvents:
         self.state_file = state_file or os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "connected_calendars.json"
         )
+
+        # Рабочие часы (недельный шаблон + точечные исключения по датам)
+        self.working_hours = WorkingHours(working_hours_file)
 
         if caldav_url and username and password:
             self._init_caldav()
@@ -887,6 +891,35 @@ class YandexCalendarEvents:
     # Получение событий
     # ------------------------------------------------------------------
 
+    def _fetch_occurrences(self, target_ids: List[str], start: datetime.datetime,
+                           end: datetime.datetime) -> List[Tuple[str, Any, Any]]:
+        """
+        Получить все вхождения событий (с разверткой повторяющихся) за период по
+        заданным календарям. Синхронный метод - вызывающая сторона сама оборачивает
+        его в asyncio.to_thread.
+
+        Returns:
+            List[Tuple[calendar_id, occurrence_vevent, raw_caldav_event]]
+        """
+        results: List[Tuple[str, Any, Any]] = []
+
+        for cid in target_ids:
+            calendar = self.available_calendars[cid]
+            events = calendar.date_search(start=start, end=end)
+
+            for event in events:
+                try:
+                    parsed = icalendar.Calendar.from_ical(event.data)
+                    occurrences = recurring_ical_events.of(parsed).between(start, end)
+
+                    for occ in occurrences:
+                        results.append((cid, occ, event))
+                except Exception as e:
+                    print(f"Ошибка при обработке события: {str(e)}")
+                    continue
+
+        return results
+
     async def get_upcoming_events(self, days: int = 90, format_type: str = "json",
                                   calendar_id: Optional[str] = None) -> Union[str, Dict[str, Any]]:
         """
@@ -927,24 +960,10 @@ class YandexCalendarEvents:
             # Выполняем синхронные операции в отдельном потоке
             def _get_events():
                 events_data = []
-
-                for cid in target_ids:
-                    calendar = self.available_calendars[cid]
-                    events = calendar.date_search(start=start, end=end)
-
-                    for event in events:
-                        try:
-                            parsed = icalendar.Calendar.from_ical(event.data)
-                            occurrences = recurring_ical_events.of(parsed).between(start, end)
-
-                            for occ in occurrences:
-                                event_data = self._vevent_dict(occ, cid)
-                                event_data["url"] = str(event.url)
-                                events_data.append(event_data)
-                        except Exception as e:
-                            print(f"Ошибка при обработке события: {str(e)}")
-                            continue
-
+                for cid, occ, event in self._fetch_occurrences(target_ids, start, end):
+                    event_data = self._vevent_dict(occ, cid)
+                    event_data["url"] = str(event.url)
+                    events_data.append(event_data)
                 return events_data
 
             # Выполняем в отдельном потоке, чтобы не блокировать асинхронный контекст
@@ -990,3 +1009,166 @@ class YandexCalendarEvents:
             if format_type.lower() == "json":
                 return {"error": error_msg}
             return error_msg
+
+    # ------------------------------------------------------------------
+    # Рабочие часы и поиск свободного времени
+    # ------------------------------------------------------------------
+
+    def get_working_hours(self, date_from: datetime.date, date_to: datetime.date) -> Dict[str, Any]:
+        """
+        Получить эффективный график работы (шаблон + применённые исключения)
+        на диапазон дат.
+
+        Args:
+            date_from: Начало диапазона
+            date_to: Конец диапазона (включительно)
+
+        Returns:
+            Dict[str, Any]: {"date_from", "date_to", "days": {ISO-дата: [[HH:MM, HH:MM], ...]}}
+                либо структурированная ошибка (_error).
+        """
+        if date_to < date_from:
+            return self._error(INVALID_INPUT, "date_to не может быть раньше date_from.")
+
+        return {
+            "date_from": date_from.isoformat(),
+            "date_to": date_to.isoformat(),
+            "days": self.working_hours.get_range(date_from, date_to),
+        }
+
+    def set_working_hours_override(self, date: datetime.date,
+                                   intervals: List[List[str]]) -> Dict[str, Any]:
+        """
+        Задать точечное исключение из недельного шаблона на конкретную дату
+        (укороченный день, отпуск, внеплановый выходной). Не трогает сам шаблон.
+
+        Args:
+            date: Дата исключения
+            intervals: Список интервалов [["HH:MM","HH:MM"], ...], пустой список - выходной
+
+        Returns:
+            Dict[str, Any]: структурированный результат (см. _success/_error).
+        """
+        try:
+            self.working_hours.set_override(date, intervals)
+        except ValueError as e:
+            return self._error(INVALID_INPUT, str(e))
+
+        return self._success(
+            f"Расписание на {date.strftime('%d.%m.%Y')} обновлено",
+            override={"date": date.isoformat(), "intervals": intervals}
+        )
+
+    @staticmethod
+    def _subtract_busy(base: List[Tuple[datetime.datetime, datetime.datetime]],
+                       busy: List[Tuple[datetime.datetime, datetime.datetime]]
+                       ) -> List[Tuple[datetime.datetime, datetime.datetime]]:
+        """
+        Вычесть занятые интервалы (busy) из базовых интервалов (base).
+        Оба списка - пары (start, end) datetime. Возвращает оставшиеся куски base
+        (0, 1 или несколько на каждый исходный интервал).
+        """
+        merged_busy: List[Tuple[datetime.datetime, datetime.datetime]] = []
+        for s, e in sorted(busy):
+            if merged_busy and s <= merged_busy[-1][1]:
+                merged_busy[-1] = (merged_busy[-1][0], max(merged_busy[-1][1], e))
+            else:
+                merged_busy.append((s, e))
+
+        result: List[Tuple[datetime.datetime, datetime.datetime]] = []
+        for b_start, b_end in base:
+            cursor = b_start
+            for busy_start, busy_end in merged_busy:
+                if busy_end <= cursor or busy_start >= b_end:
+                    continue
+                if busy_start > cursor:
+                    result.append((cursor, min(busy_start, b_end)))
+                cursor = max(cursor, busy_end)
+                if cursor >= b_end:
+                    break
+            if cursor < b_end:
+                result.append((cursor, b_end))
+
+        return result
+
+    async def find_free_slots(self, date_from: datetime.date, date_to: datetime.date,
+                              duration_minutes: int,
+                              calendar_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+        """
+        Найти свободные окна нужной продолжительности: рабочие часы (из конфига)
+        минус занятые интервалы в выбранных (или всех подключенных) календарях.
+
+        Args:
+            date_from: Начало диапазона поиска
+            date_to: Конец диапазона поиска (включительно)
+            duration_minutes: Минимальная продолжительность окна в минутах
+            calendar_ids: Id календарей для проверки занятости. Если не заданы -
+                используются все подключенные календари.
+
+        Returns:
+            Dict[str, Any]: {"slots": [{"start_time","start_display","end_time","end_display"}, ...],
+                "count": N} - максимальные свободные окна (не нарезанные по duration_minutes),
+                либо структурированная ошибка (_error).
+        """
+        if calendar_ids:
+            missing = [cid for cid in calendar_ids if cid not in self.active_calendar_ids]
+            if missing:
+                return self._error(
+                    CALENDAR_NOT_CONNECTED,
+                    f"Календари не подключены: {', '.join(missing)}. "
+                    f"Используйте list_connected_calendars, чтобы увидеть подключенные id."
+                )
+            target_ids = calendar_ids
+        else:
+            if not self.active_calendar_ids:
+                return self._error(
+                    NO_CALENDARS_CONNECTED,
+                    "Нет подключенных календарей. Используйте list_calendars и connect_calendar, "
+                    "чтобы выбрать календарь для работы."
+                )
+            target_ids = list(self.active_calendar_ids)
+
+        if date_to < date_from:
+            return self._error(INVALID_INPUT, "date_to не может быть раньше date_from.")
+
+        range_start = datetime.datetime.combine(date_from, datetime.time())
+        range_end = datetime.datetime.combine(date_to, datetime.time()) + datetime.timedelta(days=1)
+
+        try:
+            def _compute():
+                busy: List[Tuple[datetime.datetime, datetime.datetime]] = []
+                for _cid, occ, _event in self._fetch_occurrences(target_ids, range_start, range_end):
+                    # Событие с TRANSP:TRANSPARENT помечено как "не занят" - не блокирует слот
+                    if str(occ.get('transp', '')).upper() == 'TRANSPARENT':
+                        continue
+                    occ_start = self._to_naive(occ['dtstart'].dt)
+                    occ_end = self._to_naive(occ['dtend'].dt) if 'dtend' in occ else occ_start
+                    busy.append((occ_start, occ_end))
+
+                slots: List[Tuple[datetime.datetime, datetime.datetime]] = []
+                day = date_from
+                while day <= date_to:
+                    day_intervals = self.working_hours.get_intervals_for_date(day)
+                    base = [
+                        (datetime.datetime.combine(day, s), datetime.datetime.combine(day, e))
+                        for s, e in day_intervals
+                    ]
+                    for f_start, f_end in self._subtract_busy(base, busy):
+                        if (f_end - f_start).total_seconds() >= duration_minutes * 60:
+                            slots.append((f_start, f_end))
+                    day += datetime.timedelta(days=1)
+
+                return slots
+
+            slots = await asyncio.to_thread(_compute)
+        except Exception as e:
+            return self._error(CALDAV_ERROR, f"Ошибка при поиске свободных окон: {str(e)}")
+
+        slot_dicts = [
+            {
+                "start_time": s.isoformat(), "start_display": s.strftime('%d.%m.%Y %H:%M'),
+                "end_time": e.isoformat(), "end_display": e.strftime('%d.%m.%Y %H:%M'),
+            }
+            for s, e in slots
+        ]
+        return {"slots": slot_dicts, "count": len(slot_dicts)}
