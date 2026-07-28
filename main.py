@@ -23,6 +23,9 @@ MCP-сервер для Яндекс Календаря
 10. Ссылки на созвон через Yandex Telemost - постоянная для серий, новая
     уникальная для разовых онлайн-встреч (create_telemost_conference,
     location/online у create_calendar_event)
+11. Проверка занятости участников через CalDAV free/busy - для коллег в той же
+    организации Яндекс 360 (check_attendee_availability, attendees у
+    find_free_slots, check_availability у create_calendar_event)
 
 Сервер использует библиотеку FastMCP для организации взаимодействия
 с Claude через Model Context Protocol.
@@ -164,6 +167,7 @@ async def create_calendar_event(
     attendees: Optional[List[str]] = None,
     location: Optional[str] = None,
     online: bool = False,
+    check_availability: bool = True,
     ctx: Context = None
 ) -> str:
     """
@@ -199,6 +203,13 @@ async def create_calendar_event(
                     ссылка через Yandex Telemost (см. create_telemost_conference).
                     Если Telemost не настроен/недоступен - событие всё равно создаётся,
                     без ссылки, но в ответе появится "conference_warning".
+        check_availability (bool): Если True (по умолчанию) и заданы attendees -
+                    проверить их занятость на время события через CalDAV free/busy
+                    (работает только для коллег в той же организации Яндекс 360).
+                    Конфликт НЕ блокирует создание - решение приглашать занятого
+                    человека или нет за пользователем - вместо этого в ответе
+                    появляется "attendee_conflicts" (и/или "unavailable_attendees"
+                    для тех, чья занятость не проверяется).
         ctx (Context): Контекст MCP, предоставляемый автоматически.
 
     Returns:
@@ -226,7 +237,7 @@ async def create_calendar_event(
     try:
         result = await calendar_event.create_event(
             title, start, end, description, calendar_id, recurrence, attendees,
-            location, online
+            location, online, check_availability
         )
 
         if ctx:
@@ -614,11 +625,13 @@ async def find_free_slots(
     date_to: str,
     duration_minutes: int,
     calendar_ids: Optional[List[str]] = None,
+    attendees: Optional[List[str]] = None,
     ctx: Context = None
 ) -> str:
     """
     Найти свободные окна нужной продолжительности: рабочие часы (из
-    get_working_hours) минус занятые интервалы в календарях.
+    get_working_hours) минус занятые интервалы в календарях (и, если заданы
+    attendees, минус занятость приглашаемых коллег).
 
     Args:
         date_from (str): Начало диапазона поиска (ДД.ММ.ГГГГ).
@@ -626,12 +639,16 @@ async def find_free_slots(
         duration_minutes (int): Минимальная продолжительность окна в минутах.
         calendar_ids (List[str], optional): Id календарей для проверки занятости.
                     Если не заданы, используются все подключенные календари.
+        attendees (List[str], optional): Участники (email или ФИО), чью занятость
+                    тоже нужно учесть - работает только для коллег в той же
+                    организации Яндекс 360 (см. "unavailable_attendees" в ответе
+                    для тех, чья занятость не проверяется).
         ctx (Context): Контекст MCP, предоставляемый автоматически.
 
     Returns:
         str: JSON вида {"slots": [{"start_time","start_display","end_time","end_display"}, ...],
-             "count": N} - максимальные свободные окна (не нарезанные по duration_minutes),
-             либо {"error_code": "...", "error": "..."}.
+             "count": N, "unavailable_attendees"?: [...]} - максимальные свободные окна
+             (не нарезанные по duration_minutes), либо {"error_code": "...", "error": "..."}.
     """
     if ctx:
         await ctx.info(
@@ -646,7 +663,59 @@ async def find_free_slots(
             await ctx.error(str(e))
         return str(e)
 
-    result = await calendar_event.find_free_slots(d_from, d_to, duration_minutes, calendar_ids)
+    result = await calendar_event.find_free_slots(d_from, d_to, duration_minutes, calendar_ids, attendees)
+
+    if ctx and "error" in result:
+        await ctx.error(result.get("error", ""))
+
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def check_attendee_availability(
+    attendees: List[str],
+    date_from: str,
+    date_to: str,
+    ctx: Context = None
+) -> str:
+    """
+    Проверить занятость участников (email или ФИО) на диапазон дат через CalDAV
+    free/busy (RFC 6638). Read-only - никаких уведомлений/приглашений не отправляется.
+    Работает только для коллег в той же организации Яндекс 360 - для остальных
+    "available" будет null с пояснением, а не ошибочное "свободен".
+
+    Args:
+        attendees (List[str]): Участники - email или ФИО (резолвится через адресную книгу).
+        date_from (str): Начало диапазона (ДД.ММ.ГГГГ).
+        date_to (str): Конец диапазона, включительно (ДД.ММ.ГГГГ).
+        ctx (Context): Контекст MCP, предоставляемый автоматически.
+
+    Returns:
+        str: JSON вида {"attendees": [{"name","email","busy": [...]} либо
+             {"name","email","available": null, "note": "..."}, ...]} либо
+             {"success": false, "error_code": "...", "error": "..."}.
+    """
+    if ctx:
+        await ctx.info(f"Проверка занятости участников: {attendees} с {date_from} по {date_to}")
+
+    if not calendar_event.caldav_client:
+        error_msg = "Ошибка: не удалось подключиться к Яндекс Календарю. Проверьте учетные данные."
+        if ctx:
+            await ctx.error(error_msg)
+        return error_msg
+
+    try:
+        d_from = _parse_date(date_from)
+        d_to = _parse_date(date_to)
+    except ValueError as e:
+        if ctx:
+            await ctx.error(str(e))
+        return str(e)
+
+    start = datetime.datetime.combine(d_from, datetime.time())
+    end = datetime.datetime.combine(d_to, datetime.time()) + datetime.timedelta(days=1)
+
+    result = await calendar_event.get_attendee_availability(attendees, start, end)
 
     if ctx and "error" in result:
         await ctx.error(result.get("error", ""))
