@@ -97,7 +97,8 @@ class YandexCalendarEvents:
     # повторяющихся - сам проставляет DTSTART;TZID=Asia/Krasnoyarsk и переводит RRULE UNTIL
     # в UTC (Z), даже если изначально отправлялись наивные значения (подтверждено вживую).
     # Поэтому все даты читаются через _to_naive (аккуратно приводит и то, и другое к
-    # наивному локальному времени), а UNTIL при отправке явно кодируется в UTC через _until_utc.
+    # наивному локальному времени), а UNTIL и free/busy-запросы при отправке явно
+    # кодируются в UTC через _to_account_utc.
     _ACCOUNT_TZ = ZoneInfo("Asia/Krasnoyarsk")
 
     def __init__(self, caldav_url: str = None,
@@ -109,6 +110,7 @@ class YandexCalendarEvents:
         self.username = username
         self.password = password
         self.caldav_client = None
+        self.principal = None
 
         # Все календари, найденные в аккаунте: id -> объект Calendar
         self.available_calendars: Dict[str, Any] = {}
@@ -148,8 +150,9 @@ class YandexCalendarEvents:
                 password=self.password
             )
 
-            # Получаем principal (основной календарь)
+            # Получаем principal (основной календарь) - используется и для free/busy запросов
             principal = self.caldav_client.principal()
+            self.principal = principal
 
             # Получаем все доступные календари
             calendars = principal.calendars()
@@ -178,6 +181,7 @@ class YandexCalendarEvents:
         except Exception as e:
             print(f"CalDAV Error: {str(e)}")
             self.caldav_client = None
+            self.principal = None
             self.available_calendars = {}
             self.calendar_meta = {}
             self.active_calendar_ids = []
@@ -377,15 +381,24 @@ class YandexCalendarEvents:
         return datetime.datetime.combine(value, datetime.time())
 
     @classmethod
-    def _until_utc(cls, local_naive: datetime.datetime) -> datetime.datetime:
+    def _to_account_utc(cls, local_naive: datetime.datetime) -> datetime.datetime:
         """
-        Подготовить значение для RRULE UNTIL: явно в UTC, пересчитанное из наивного
-        локального времени аккаунта (Красноярск, UTC+7). RFC5545 §3.3.10 требует
-        UTC для UNTIL, когда DTSTART несёт таймзону - а Яндекс всегда проставляет
-        TZID на DTSTART повторяющихся событий, даже для изначально наивных значений
-        (подтверждено вживую: отправка наивного/floating UNTIL рядом с TZID'нутым
-        DTSTART приводит к тому, что сервер переинтерпретирует границу серии не там,
-        где она задумывалась).
+        Пересчитать наивное локальное время аккаунта (Красноярск, UTC+7) в явный
+        aware UTC. Используется в двух местах, где Яндекс не работает с наивным
+        временем так же честно, как с обычными DTSTART/DTEND событий:
+
+        1. RRULE UNTIL: RFC5545 §3.3.10 требует UTC для UNTIL, когда DTSTART несёт
+           таймзону - а Яндекс всегда проставляет TZID на DTSTART повторяющихся
+           событий, даже для изначально наивных значений (подтверждено вживую:
+           наивный/floating UNTIL рядом с TZID'нутым DTSTART сервер
+           переинтерпретирует не там, где он задумывался).
+        2. CalDAV free/busy запрос (Principal.freebusy_request, RFC 6638): в отличие
+           от обычных CRUD-операций с событиями, caldav строит scheduling-запрос
+           через icalendar напрямую (без автоконвертации в UTC) - наивное время
+           уходит на сервер как floating, и Яндекс интерпретирует floating-время в
+           таком запросе как московское (UTC+3), а не как настоящий часовой пояс
+           аккаунта (подтверждено вживую: одно и то же наивное время давало разный
+           результат в зависимости от того, передано явно в UTC или как floating).
         """
         return local_naive.replace(tzinfo=cls._ACCOUNT_TZ).astimezone(datetime.timezone.utc)
 
@@ -484,7 +497,7 @@ class YandexCalendarEvents:
         if until:
             try:
                 day, month, year = map(int, str(until).split('.'))
-                rrule["UNTIL"] = [self._until_utc(datetime.datetime(year, month, day, 23, 59, 59))]
+                rrule["UNTIL"] = [self._to_account_utc(datetime.datetime(year, month, day, 23, 59, 59))]
             except ValueError:
                 return None, self._error(
                     INVALID_INPUT, "Некорректный формат 'until', используйте ДД.ММ.ГГГГ."
@@ -545,7 +558,8 @@ class YandexCalendarEvents:
                            recurrence: Optional[Dict[str, Any]] = None,
                            attendees: Optional[List[str]] = None,
                            location: Optional[str] = None,
-                           online: bool = False) -> Dict[str, Any]:
+                           online: bool = False,
+                           check_availability: bool = True) -> Dict[str, Any]:
         """
         Создать новое событие через CalDAV
 
@@ -570,6 +584,11 @@ class YandexCalendarEvents:
                 разового - новая уникальная ссылка через Telemost API. Если Telemost
                 не настроен/недоступен - событие всё равно создаётся, без location,
                 но в ответе появляется "conference_warning".
+            check_availability: Если True (по умолчанию) и заданы attendees - проверить
+                их занятость на время события через CalDAV free/busy (работает только
+                для коллег в той же организации Яндекс 360). Конфликт **не блокирует**
+                создание - это решение пользователя, приглашать занятого человека или
+                нет - вместо этого в ответе появляется "attendee_conflicts".
 
         Returns:
             Dict[str, Any]: {"success": True, "message": ..., "event": {...}} либо
@@ -590,6 +609,40 @@ class YandexCalendarEvents:
             resolved_attendees, attendees_error = await self._resolve_attendees(attendees)
             if attendees_error:
                 return attendees_error
+
+        attendee_conflicts: List[Dict[str, Any]] = []
+        unavailable_attendees: List[str] = []
+        availability_warning = None
+        if resolved_attendees and check_availability:
+            try:
+                emails = [a["email"] for a in resolved_attendees]
+
+                # Scheduling-запрос caldav не конвертирует наивное время в UTC сам
+                # (в отличие от обычных CRUD-операций) - делаем это явно, иначе Яндекс
+                # интерпретирует floating-время как московское, а не как аккаунта
+                def _query():
+                    return self.principal.freebusy_request(
+                        self._to_account_utc(start), self._to_account_utc(end), emails
+                    )
+                raw_result = await asyncio.to_thread(_query)
+                errors = raw_result.get("errors", {}) or {}
+
+                for a in resolved_attendees:
+                    key = f"mailto:{a['email']}"
+                    if key in errors:
+                        unavailable_attendees.append(a["email"])
+                        continue
+                    fb_obj = raw_result.get(key)
+                    busy = self._parse_freebusy_response(fb_obj) if fb_obj is not None else []
+                    overlapping = [
+                        b for b in busy
+                        if datetime.datetime.fromisoformat(b["start_time"]) < end
+                        and datetime.datetime.fromisoformat(b["end_time"]) > start
+                    ]
+                    if overlapping:
+                        attendee_conflicts.append({"name": a["name"], "email": a["email"], "busy": overlapping})
+            except Exception as e:
+                availability_warning = f"Не удалось проверить занятость участников: {str(e)}"
 
         resolved_location = location
         conference_warning = None
@@ -637,6 +690,12 @@ class YandexCalendarEvents:
         event_dict = self._vevent_dict(vevent, resolved_id)
         calendar_name = self.calendar_meta[resolved_id]["name"]
         extra = {"conference_warning": conference_warning} if conference_warning else {}
+        if attendee_conflicts:
+            extra["attendee_conflicts"] = attendee_conflicts
+        if unavailable_attendees:
+            extra["unavailable_attendees"] = unavailable_attendees
+        if availability_warning:
+            extra["availability_warning"] = availability_warning
         return self._success(
             f"Событие '{title}' успешно создано в календаре '{calendar_name}'",
             event=event_dict, **extra
@@ -866,7 +925,7 @@ class YandexCalendarEvents:
         # Обрезаем старую серию по UNTIL - фиксирует прошлые вхождения под тем же UID
         truncated_rrule = dict(old_rrule)
         truncated_rrule.pop('COUNT', None)
-        truncated_rrule['UNTIL'] = [self._until_utc(occurrence_start - datetime.timedelta(seconds=1))]
+        truncated_rrule['UNTIL'] = [self._to_account_utc(occurrence_start - datetime.timedelta(seconds=1))]
         master_vevent.pop('rrule')
         master_vevent.add('rrule', truncated_rrule)
 
@@ -996,7 +1055,7 @@ class YandexCalendarEvents:
                 old_rrule = master_vevent.get('rrule')
                 truncated_rrule = dict(old_rrule)
                 truncated_rrule.pop('COUNT', None)
-                truncated_rrule['UNTIL'] = [self._until_utc(occurrence_start - datetime.timedelta(seconds=1))]
+                truncated_rrule['UNTIL'] = [self._to_account_utc(occurrence_start - datetime.timedelta(seconds=1))]
                 master_vevent.pop('rrule')
                 master_vevent.add('rrule', truncated_rrule)
                 self._remove_overrides_from(caldav_event.icalendar_instance, occurrence_start)
@@ -1220,10 +1279,12 @@ class YandexCalendarEvents:
 
     async def find_free_slots(self, date_from: datetime.date, date_to: datetime.date,
                               duration_minutes: int,
-                              calendar_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+                              calendar_ids: Optional[List[str]] = None,
+                              attendees: Optional[List[str]] = None) -> Dict[str, Any]:
         """
         Найти свободные окна нужной продолжительности: рабочие часы (из конфига)
-        минус занятые интервалы в выбранных (или всех подключенных) календарях.
+        минус занятые интервалы в выбранных (или всех подключенных) календарях, и
+        (если заданы attendees) минус занятость приглашаемых коллег.
 
         Args:
             date_from: Начало диапазона поиска
@@ -1231,10 +1292,13 @@ class YandexCalendarEvents:
             duration_minutes: Минимальная продолжительность окна в минутах
             calendar_ids: Id календарей для проверки занятости. Если не заданы -
                 используются все подключенные календари.
+            attendees: Участники (email или ФИО), чью занятость тоже нужно учесть -
+                работает только для коллег в той же организации Яндекс 360, для
+                остальных слот не гарантирован (см. "unavailable_attendees" в ответе).
 
         Returns:
-            Dict[str, Any]: {"slots": [{"start_time","start_display","end_time","end_display"}, ...],
-                "count": N} - максимальные свободные окна (не нарезанные по duration_minutes),
+            Dict[str, Any]: {"slots": [...], "count": N, "unavailable_attendees"?: [...]}
+                - максимальные свободные окна (не нарезанные по duration_minutes),
                 либо структурированная ошибка (_error).
         """
         if calendar_ids:
@@ -1261,9 +1325,23 @@ class YandexCalendarEvents:
         range_start = datetime.datetime.combine(date_from, datetime.time())
         range_end = datetime.datetime.combine(date_to, datetime.time()) + datetime.timedelta(days=1)
 
+        attendee_busy: List[Tuple[datetime.datetime, datetime.datetime]] = []
+        unavailable_attendees: List[str] = []
+        if attendees:
+            resolved, error = await self._resolve_attendees(attendees)
+            if error:
+                return error
+            emails = [a["email"] for a in resolved]
+            try:
+                attendee_busy, unavailable_attendees = await self._fetch_busy_for_emails(
+                    emails, range_start, range_end
+                )
+            except Exception as e:
+                return self._error(CALDAV_ERROR, f"Ошибка при проверке занятости участников: {str(e)}")
+
         try:
             def _compute():
-                busy: List[Tuple[datetime.datetime, datetime.datetime]] = []
+                busy: List[Tuple[datetime.datetime, datetime.datetime]] = list(attendee_busy)
                 for _cid, occ, _event in self._fetch_occurrences(target_ids, range_start, range_end):
                     # Событие с TRANSP:TRANSPARENT помечено как "не занят" - не блокирует слот
                     if str(occ.get('transp', '')).upper() == 'TRANSPARENT':
@@ -1298,7 +1376,10 @@ class YandexCalendarEvents:
             }
             for s, e in slots
         ]
-        return {"slots": slot_dicts, "count": len(slot_dicts)}
+        result = {"slots": slot_dicts, "count": len(slot_dicts)}
+        if unavailable_attendees:
+            result["unavailable_attendees"] = unavailable_attendees
+        return result
 
     # ------------------------------------------------------------------
     # Контакты и участники событий
@@ -1378,3 +1459,132 @@ class YandexCalendarEvents:
             resolved.append({"name": result["name"], "email": result["email"]})
 
         return resolved, None
+
+    # ------------------------------------------------------------------
+    # Занятость участников (CalDAV free/busy, RFC 6638)
+    # ------------------------------------------------------------------
+
+    def _parse_freebusy_response(self, fb_obj) -> List[Dict[str, Any]]:
+        """
+        Распарсить объект FreeBusy (ответ на freebusy_request) в список занятых
+        интервалов. Периоды в VFREEBUSY всегда приходят как честный aware UTC -
+        конвертируем в локальное время аккаунта тем же _to_naive, что и везде.
+        """
+        data = getattr(fb_obj, 'data', None)
+        if not data:
+            return []
+
+        parsed = icalendar.Calendar.from_ical(data)
+        intervals: List[Dict[str, Any]] = []
+        for comp in parsed.walk('VFREEBUSY'):
+            raw = comp.get('freebusy')
+            if raw is None:
+                continue
+            items = raw if isinstance(raw, list) else [raw]
+            for item in items:
+                start_dt, end_dt = item.dt
+                start_local = self._to_naive(start_dt)
+                end_local = self._to_naive(end_dt)
+                intervals.append({
+                    "start_time": start_local.isoformat(),
+                    "start_display": start_local.strftime('%d.%m.%Y %H:%M'),
+                    "end_time": end_local.isoformat(),
+                    "end_display": end_local.strftime('%d.%m.%Y %H:%M'),
+                    "status": str(item.params.get('FBTYPE', 'BUSY')),
+                })
+
+        intervals.sort(key=lambda x: x['start_time'])
+        return intervals
+
+    async def _fetch_busy_for_emails(self, emails: List[str], start: datetime.datetime,
+                                     end: datetime.datetime) -> Tuple[List[Tuple[datetime.datetime, datetime.datetime]], List[str]]:
+        """
+        Получить занятые интервалы (BUSY и BUSY-TENTATIVE) для списка email через
+        CalDAV free/busy. Работает только для людей в той же организации Яндекс 360 -
+        для остальных Яндекс возвращает ошибку авторизации ("No authority"), такие
+        email возвращаются отдельным списком unavailable, а не молча считаются свободными.
+
+        Returns:
+            Tuple[busy_intervals, unavailable_emails]
+        """
+        if not emails or not self.principal:
+            return [], list(emails)
+
+        def _query():
+            return self.principal.freebusy_request(
+                self._to_account_utc(start), self._to_account_utc(end), emails
+            )
+
+        raw_result = await asyncio.to_thread(_query)
+        errors = raw_result.get("errors", {}) or {}
+
+        busy: List[Tuple[datetime.datetime, datetime.datetime]] = []
+        unavailable: List[str] = []
+        for email in emails:
+            key = f"mailto:{email}"
+            if key in errors:
+                unavailable.append(email)
+                continue
+            fb_obj = raw_result.get(key)
+            if fb_obj is None:
+                unavailable.append(email)
+                continue
+            for interval in self._parse_freebusy_response(fb_obj):
+                busy.append((
+                    datetime.datetime.fromisoformat(interval["start_time"]),
+                    datetime.datetime.fromisoformat(interval["end_time"]),
+                ))
+
+        return busy, unavailable
+
+    async def get_attendee_availability(self, attendees: List[str],
+                                        start: datetime.datetime,
+                                        end: datetime.datetime) -> Dict[str, Any]:
+        """
+        Проверить занятость участников (email или ФИО, резолвится через адресную
+        книгу) в указанном диапазоне через CalDAV free/busy. Работает только для
+        коллег в той же организации Яндекс 360 - для остальных возвращается
+        "available": null с пояснением, а не ошибочное "свободен".
+
+        Args:
+            attendees: Список участников (email или ФИО)
+            start: Начало диапазона
+            end: Конец диапазона
+
+        Returns:
+            Dict[str, Any]: {"attendees": [{"name","email","available","busy","note"?}, ...]}
+                либо структурированная ошибка (_error).
+        """
+        resolved, error = await self._resolve_attendees(attendees)
+        if error:
+            return error
+
+        emails = [a["email"] for a in resolved]
+
+        try:
+            def _query():
+                return self.principal.freebusy_request(
+                    self._to_account_utc(start), self._to_account_utc(end), emails
+                )
+            raw_result = await asyncio.to_thread(_query)
+        except Exception as e:
+            return self._error(CALDAV_ERROR, f"Ошибка запроса занятости: {str(e)}")
+
+        errors = raw_result.get("errors", {}) or {}
+        results = []
+        for attendee in resolved:
+            key = f"mailto:{attendee['email']}"
+            if key in errors:
+                results.append({
+                    "name": attendee["name"], "email": attendee["email"],
+                    "available": None, "busy": [],
+                    "note": "Занятость недоступна: человек не в вашей организации Яндекс 360 "
+                            "(free/busy работает только для коллег того же домена)."
+                })
+                continue
+
+            fb_obj = raw_result.get(key)
+            busy = self._parse_freebusy_response(fb_obj) if fb_obj is not None else []
+            results.append({"name": attendee["name"], "email": attendee["email"], "busy": busy})
+
+        return {"attendees": results}
